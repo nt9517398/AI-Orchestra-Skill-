@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "orchestra": {
+      "command": "/ABSOLUTE/PATH/TO/orchestra-mcp/.venv/bin/python",
+      "args": ["/ABSOLUTE/PATH/TO/orchestra-mcp/orchestra_mcp_server.py"]
+    }
+  }
+}

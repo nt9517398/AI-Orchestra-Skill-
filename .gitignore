@@ -1,9 +1,10 @@
+.venv/
+venv/
 __pycache__/
-memory_bank.json
-memory_bank.tmp
 .env
+*.zip
+dispatch_log.jsonl
+memory_bank.*
 results/
 _archive*/
 _backup*/
-.venv/
-venv/

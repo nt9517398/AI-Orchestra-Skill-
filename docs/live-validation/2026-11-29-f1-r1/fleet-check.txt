@@ -1,0 +1,44 @@
+OK        deepseek-v4-pro              OK  deepseek-v4-pro  budget 384,000  1.3s
+OK        deepseek-v4.1-flash          OK  deepseek-flash  budget 384,000  0.9s
+OK        glm-5.3                      OK  glm-5.3  budget 131,072  1.8s
+OK        meta/muse-spark-1.3          OK  meta/muse-spark-1.3  budget 640,000  declared 943,718  2.9s
+OK        meta/muse-ember              OK  meta/muse-ember  budget 128,000  declared 943,718  1.3s
+PROBLEM   moonshotai/kimi-k3.1         ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/moonshotai/kimi-k3.1: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"moonshotai/kimi-k3.1 is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'moonshotai/kimi-k3.1' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+OK        openai/gpt-terra-latest      OK  openai/gpt-6.1-terra  budget 64,000  1.1s
+          ~> could not compare the budget with a declared ceiling — [ERROR] '~openai/gpt-terra-latest' has no live endpoints on OpenRouter — delisted?
+OK        x-ai/grok-latest             OK  x-ai/grok-4.7  budget 64,000  1.0s
+          ~> could not compare the budget with a declared ceiling — [ERROR] '~x-ai/grok-latest' has no live endpoints on OpenRouter — delisted?
+PROBLEM   google/gemini-flash-latest   SUBSTITUTED  budget 64,000  1.6s
+          -> [SUBSTITUTED] requested 'google/gemini-flash-latest' but the endpoint served 'google/gemini-4-hydrogen' — do not audit this as content; re-verify the pin — if that served name is a legitimate alias of this model, widen its provenance rule (served_as / exact_served); if it is a different tier, the rejection is correct
+          ~> could not compare the budget with a declared ceiling — [ERROR] '~google/gemini-flash-latest' has no live endpoints on OpenRouter — delisted?
+OK        qwen/qwen4-max               OK  qwen/qwen4-max  budget 128,000  declared 131,072  1.6s
+OK        tencent/hy4                  OK  tencent/hy4  budget 128,000  declared 943,718  1.5s
+PROBLEM   liquidai/lfm3-1.7b:free      ERROR  budget 64,000  0.1s
+          -> the test call returned ERROR: [ERROR] openrouter/liquidai/lfm3-1.7b:free: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"liquidai/lfm3-1.7b:free is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'liquidai/lfm3-1.7b:free' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+OK        particle-ai/particle-1:free  OK  particle-ai/particle-1:free  budget 128,000  declared 943,718  0.4s
+PROBLEM   recursive/flint:free         ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/recursive/flint:free: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"recursive/flint:free is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'recursive/flint:free' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+OK        nvidia/nemotron-3.5-super-vl:free OK  nvidia/nemotron-3.5-super-vl:free  budget 128,000  declared 131,072  0.5s
+OK        nvidia/nemotron-3.5-lightning:free OK  nvidia/nemotron-3.5-lightning:free  budget 65,536  declared 65,536  3.1s
+PROBLEM   nvidia/nemotron-3-ultra:free ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/nvidia/nemotron-3-ultra:free: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"nvidia/nemotron-3-ultra:free is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'nvidia/nemotron-3-ultra:free' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+PROBLEM   nvidia/nemotron-3-nano-omni:free ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/nvidia/nemotron-3-nano-omni:free: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"nvidia/nemotron-3-nano-omni:free is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'nvidia/nemotron-3-nano-omni:free' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+PROBLEM   google/gemma-4-26b-a4b:free  ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/google/gemma-4-26b-a4b:free: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"google/gemma-4-26b-a4b:free is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'google/gemma-4-26b-a4b:free' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+OK        ibm-granite/granite-4.2-8b   OK  ibm-granite/granite-4.2-8b  budget 117,964  declared 117,964  0.5s
+OK        radixark/daisyrose-27b       OK  radixark/daisyrose-27b  budget 128,000  declared 235,929  0.6s
+PROBLEM   ricursive/ripple-65b-preview ERROR  budget 64,000  0.2s
+          -> the test call returned ERROR: [ERROR] openrouter/ricursive/ripple-65b-preview: HTTP 400 — 400 Client Error: Bad Request for url: https://openrouter.ai/api/v1/chat/completions {"error":{"message":"ricursive/ripple-65b-preview is not a valid model ID","code":400},"user_id":"user_<redacted>"}
+          ~> could not compare the budget with a declared ceiling — [ERROR] 'ricursive/ripple-65b-preview' was not found on OpenRouter — check the slug (author/name) against openrouter.ai/models
+OK        typesafe/jev-latest          typesafe/jev-1.14-20261014
+OK        perplexity/pplx-decider-latest perplexity/pplx-decider-v1.2-20261016
+
+8 PROBLEM(S) — see the rows

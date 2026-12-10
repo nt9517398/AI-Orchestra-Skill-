@@ -14,7 +14,8 @@ endpoint (OpenRouter's, by default) and records pass / partial / fail per featur
   thinking        a `thinking` request is accepted (Claude Code sends one on every call)
   claude_code_worker  a real headless Claude Code run fixes a bug and the test passes (GATE)
 
-A model is ELIGIBLE only if both gates pass (UPGRADE-PLAN-v21.md, Phase 2).
+A model is ELIGIBLE only if both gates pass (docs/history/UPGRADE-PLAN-v21.md, Phase 2;
+current execution sequence: ../../../PLAN.md and ../../../TODO.md).
 
 Every request and response goes to a JSONL file; `report` builds docs/agent-compatibility.md
 from those files alone, so a verdict can always be traced to a raw exchange. The key is sent in
@@ -42,21 +43,40 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[2]))     # orchestra_swarm.py, stdlib only
+from orchestra_swarm import MAX_TURNS, base_env, host_lock  # noqa: E402
+
 API_VERSION = "2023-06-01"
 DEFAULT_BASE = "https://openrouter.ai/api"
 FEATURES = ("basic", "pin", "forced_tool", "tool_loop", "parallel_tools", "streaming",
             "caching", "thinking", "claude_code_worker")
 GATES = ("tool_loop", "claude_code_worker")
-# Mirrors orchestra_mcp_server.py (a test fails if the two drift apart).
+# Mirrors orchestra_mcp_server.py (a test fails if the two drift apart). auto_tools: the model
+# chooses its own tool calls; the harness never forces one (owner decision, 2026-12-01).
 MODELS = {
-    "meta/muse-spark-1.3": {"wire": "meta/muse-spark-1.3", "pin": "Meta"},
-    "meta/muse-ember": {"wire": "meta/muse-ember", "pin": "Meta"},
-    "moonshotai/kimi-k3.1": {"wire": "moonshotai/kimi-k3.1", "pin": "wafer/us"},
+    "meta/muse-spark-1.3": {"wire": "meta/muse-spark-1.3", "pin": "Meta", "auto_tools": True},
+    "meta/muse-ember": {"wire": "meta/muse-ember", "pin": "Meta", "auto_tools": True},
+    "moonshotai/kimi-k3.1-pro": {"wire": "moonshotai/kimi-k3.1-pro", "pin": "wafer/us"},
     "openai/gpt-terra-latest": {"wire": "~openai/gpt-terra-latest", "pin": None},
     "x-ai/grok-latest": {"wire": "~x-ai/grok-latest", "pin": None},
     "google/gemini-flash-latest": {"wire": "~google/gemini-flash-latest", "pin": None},
     "qwen/qwen4-max": {"wire": "qwen/qwen4-max", "pin": None},
     "tencent/hy4": {"wire": "tencent/hy4", "pin": None},
+    # 2026-11-29 screenshot-derived candidates. Inclusion here is a request to test,
+    # not an eligibility verdict; report --eligible-json still requires both gates.
+    # Six slugs corrected by the F1 live check (2026-11-29); see the server registry.
+    "liquid/lfm-3-1.7b:free": {"wire": "liquid/lfm-3-1.7b:free", "pin": None},
+    "particle-ai/particle-1:free": {"wire": "particle-ai/particle-1:free", "pin": None},
+    "recursive/flint-v1.0:free": {"wire": "recursive/flint-v1.0:free", "pin": None},
+    "nvidia/nemotron-3.5-super-vl:free": {"wire": "nvidia/nemotron-3.5-super-vl:free", "pin": None},
+    "nvidia/nemotron-3.5-lightning:free": {"wire": "nvidia/nemotron-3.5-lightning:free", "pin": None},
+    "nvidia/nemotron-3-ultra-550b-a55b:free": {"wire": "nvidia/nemotron-3-ultra-550b-a55b:free", "pin": None},
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {"wire": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "pin": None},
+    "ibm-granite/granite-4.2-8b": {"wire": "ibm-granite/granite-4.2-8b", "pin": None},
+    "radixark/daisyrose-27b": {"wire": "radixark/daisyrose-27b", "pin": None},
+    "ricursiveai/ripple-65b-preview": {"wire": "ricursiveai/ripple-65b-preview", "pin": None},
+    "minimax/minimax-m4": {"wire": "minimax/minimax-m4", "pin": "minimax"},
+    "amazon/ergo-1.0": {"wire": "amazon/ergo-1.0", "pin": "Amazon Bedrock"},
 }
 TOOLS = [
     {"name": "add", "description": "Add two integers.",
@@ -217,6 +237,10 @@ def _why(resp: Resp) -> str:
     return f"HTTP {resp.status}: {redact(resp.text, '')[:160]}"
 
 
+def force_add(spec: dict) -> dict:
+    return {} if spec.get("auto_tools") else {"tool_choice": {"type": "tool", "name": "add"}}
+
+
 def body_for(spec: dict, use_pin: bool, **kw) -> dict:
     b = {"model": spec["wire"], **kw}
     b.update(spec.get("extra", {}))
@@ -247,14 +271,18 @@ def f_pin(c: Client, label, spec, use_pin):
         (r.json or {}).get("provider")
     if served is None:
         return "partial", "accepted, but the response does not name the serving host"
-    return ("pass", f"served by {served}") if str(served).lower() == spec["pin"].lower() else \
+    # A pin may name a region ("wafer/us"); the reply names only the host ("Wafer").
+    allowed = (spec["pin"].lower(), spec["pin"].lower().split("/")[0])
+    return ("pass", f"served by {served}") if str(served).lower() in allowed else \
         ("fail", f"pinned to {spec['pin']} but served by {served}")
 
 
 def f_forced_tool(c: Client, label, spec, use_pin):
+    if spec.get("auto_tools"):
+        return "skip", "not asked: this model chooses its own tool calls"
     r = c.post(label, "forced_tool", body_for(
         spec, use_pin, max_tokens=256, tools=TOOLS[:1],
-        tool_choice={"type": "tool", "name": "add"},
+        **force_add(spec),
         messages=[{"role": "user", "content": "Use the add tool to add 2 and 3."}]))
     if not r.ok:
         return "fail", _why(r)
@@ -323,7 +351,7 @@ def f_streaming(c: Client, label, spec, use_pin):
         return "fail", f"text stream incomplete: {sorted(set(map(str, names)))}"
     r = c.post(label, "streaming", body_for(
         spec, use_pin, max_tokens=256, tools=TOOLS[:1],
-        tool_choice={"type": "tool", "name": "add"},
+        **force_add(spec),
         messages=[{"role": "user", "content": "Use the add tool to add 2 and 3."}]), stream=True)
     if not r.ok or not r.events:
         return "partial", "text streams; tool stream: " + (_why(r) if not r.ok else "no events")
@@ -386,21 +414,23 @@ TASK = ("median() in median.py returns the wrong value for lists of even length.
         "Do not edit check.py. You can only read and edit files.")
 
 
-def worker_env(key: str, base: str, wire: str, home: str, max_output=None) -> dict:
-    """Everything the worker may see: a PATH, an empty HOME, and its one credential."""
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": home,
+def worker_env(key: str, base: str, wire: str, home: str, max_output=None, pin=None) -> dict:
+    """Everything the worker may see: the swarm launcher's base_env() and its one credential."""
+    env = {**base_env(home),
            "ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": key, "ANTHROPIC_API_KEY": "",
            "ANTHROPIC_MODEL": wire, "ANTHROPIC_SMALL_FAST_MODEL": wire,
-           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", **host_lock(pin)}
     if max_output:
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output)
     return env
 
 
-def worker_command(claude: str, wire: str, task: str = TASK) -> list:
-    return [claude, "-p", task, "--model", wire, "--tools", "Read,Edit",
-            "--allowedTools", "Read,Edit", "--permission-mode", "acceptEdits",
-            "--max-turns", "8", "--strict-mcp-config", "--setting-sources", "",
+def worker_command(claude: str, wire: str) -> list:
+    """The task goes on stdin, as the swarm launcher sends it. No allow rule: a bare "Read" or
+    "Edit" rule approves any path; acceptEdits alone keeps the worker in its folder."""
+    return [claude, "-p", "--model", wire, "--tools", "Read,Edit",
+            "--allowedTools", "", "--permission-mode", "acceptEdits",
+            "--max-turns", str(MAX_TURNS), "--strict-mcp-config", "--setting-sources", "",
             "--output-format", "json"]
 
 
@@ -414,7 +444,7 @@ def run_checker(project: Path) -> int:
 
 
 def run_worker(claude: str, base: str, key: str, wire: str, max_output=None, timeout: int = 300,
-               runner=subprocess.run) -> dict:
+               runner=subprocess.run, pin=None) -> dict:
     """Pass only if the checker fails before, passes after, median.py changed, check.py did not,
     and the worker exited cleanly. The checker is run here, never by the worker."""
     with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as home:
@@ -425,15 +455,16 @@ def run_worker(claude: str, base: str, key: str, wire: str, max_output=None, tim
         t0 = time.time()
         try:
             p = runner(worker_command(claude, wire), cwd=project, capture_output=True,
-                       text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                       env=worker_env(key, base, wire, home, max_output))
+                       encoding="utf-8", errors="replace", timeout=timeout,
+                       input=TASK,
+                       env=worker_env(key, base, wire, home, max_output, pin))
             rc, out, err = p.returncode, p.stdout or "", p.stderr or ""
         except subprocess.TimeoutExpired:
             rc, out, err = -1, "", "timed out"
         after = run_checker(project)
-        changed = (project / "median.py").read_text() != BROKEN
-        untouched = (project / "check.py").read_text() == CHECK
-    detail = {"claude_exit": rc, "check_before": before, "check_after": after,
+        changed = (project / "median.py").read_text(encoding="utf-8", errors="replace") != BROKEN
+        untouched = (project / "check.py").read_text(encoding="utf-8", errors="replace") == CHECK
+    detail = {"pin": pin, "claude_exit": rc, "check_before": before, "check_after": after,
               "median_changed": changed, "check_untouched": untouched,
               "seconds": round(time.time() - t0, 1), "stdout": redact(out[:3000], key),
               "stderr": redact(err[:1000], key)}
@@ -518,8 +549,8 @@ class RecordingStub:
 
 def claude_version(claude: str) -> str:
     try:
-        return subprocess.run([claude, "--version"], capture_output=True, text=True,
-                              timeout=30).stdout.strip()
+        return subprocess.run([claude, "--version"], capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=30).stdout.strip()
     except Exception as e:
         return f"unknown ({type(e).__name__})"
 
@@ -534,8 +565,9 @@ def run_cap_check(claude: str, wire: str = "meta/muse-spark-1.3",
         try:
             with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as home:
                 try:
-                    runner(worker_command(claude, wire, "say ok"), cwd=work, capture_output=True,
-                           text=True, timeout=120, stdin=subprocess.DEVNULL,
+                    runner(worker_command(claude, wire), cwd=work, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=120,
+                           input="say ok",
                            env=worker_env("dummy", stub.url, wire, home, cap))
                 except Exception as e:
                     rows.append({"type": "cap", "claude_version": version, "wire": wire,
@@ -560,7 +592,7 @@ def run_cap_check(claude: str, wire: str = "meta/muse-spark-1.3",
 def run_model(client: Client, label: str, spec: dict, features=FEATURES, worker=None) -> dict:
     """{feature: (status, note)}. A feature that raises is recorded as a failure, never skipped
     silently; running out of request budget stops the model and records what was not run."""
-    results, use_pin = {}, False
+    results, use_pin = {}, True      # a pinned model is locked in every feature, always
     for feat in features:
         try:
             if feat == "claude_code_worker":
@@ -572,8 +604,6 @@ def run_model(client: Client, label: str, spec: dict, features=FEATURES, worker=
                     status, note = d["status"], d["note"]
             else:
                 status, note = FEATURE_FUNCS[feat](client, label, spec, use_pin)
-                if feat == "pin":
-                    use_pin = status in ("pass", "partial")
         except BudgetExceeded as e:
             status, note = "skip", f"not run: {e}"
         except Exception as e:
@@ -603,7 +633,7 @@ def eligible_models(log_dir) -> list:
     for r in read_logs(log_dir):
         if r.get("type") == "verdict":
             verdicts.setdefault(r["model"], {})[r["feature"]] = (r["status"], r["note"])
-    return sorted(m for m, res in verdicts.items() if eligible(res))
+    return sorted(m for m, res in verdicts.items() if m in MODELS and eligible(res))
 
 
 def build_report(log_dir) -> str:
@@ -646,7 +676,8 @@ def build_report(log_dir) -> str:
         for m, res in sorted(verdicts.items()):
             cells = [res.get(f, ("skip", ""))[0].upper() for f in FEATURES]
             out.append(f"| `{m}` | " + " | ".join(cells) + " | "
-                       + ("**yes**" if eligible(res) else "no") + " |")
+                       + ("no (removed)" if m not in MODELS else
+                          "**yes**" if eligible(res) else "no") + " |")
         out += ["", "### Notes", ""]
         for m, res in sorted(verdicts.items()):
             for f in FEATURES:
@@ -728,7 +759,8 @@ def main(argv=None) -> int:
     for label in wanted:
         client = Client(a.base, key, out / f"{_safe(label)}.jsonl", max_requests=a.max_requests)
         worker = {"claude": a.claude, "base": a.base, "key": key,
-                  "wire": MODELS[label]["wire"], "max_output": a.max_output} if a.worker else None
+                  "wire": MODELS[label]["wire"], "max_output": a.max_output,
+                  "pin": MODELS[label]["pin"]} if a.worker else None
         summary[label] = run_model(client, label, MODELS[label], features, worker)
         print(f"{label}: " + ", ".join(f"{f}={s}" for f, (s, _) in summary[label].items())
               + f" | eligible={eligible(summary[label])} | requests={client.requests}"
