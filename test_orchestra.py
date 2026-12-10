@@ -23,6 +23,7 @@ os.environ.pop("ORCHESTRA_DYNAMIC_FLEET", None)     # the default: dynamic fleet
 import orchestra_mcp_server as o
 
 _TEST_DIR = o.Path(_TEST_DIR_PATH)
+_CORE = frozenset(o._MODELS)        # the registry as shipped
 
 # No test may reach the network. A test that needs a reply fakes it (_with_fake_get,
 # _with_fake_decisions, a patched requests.post); anything else fails loudly here. The one
@@ -903,26 +904,26 @@ def test_decide_posts_system_one_body_to_decisions_endpoint():
 
     def handler(url, **kw):
         seen["url"], seen["json"] = url, kw["json"]
-        return _FakeResp(200, {"model": "typesafe/jev-1.13-20260917", "provider": "TypeSafe",
+        return _FakeResp(200, {"model": "typesafe/jev-latest-20260917", "provider": "TypeSafe",
                                "answers": {"needs_fleet": {"type": "noul", "noul": 0.91}},
                                "usage": {"cost": 1e-05}})
     res = _with_fake_decisions(handler, lambda: o._decide_raw(
-        "typesafe/jev-1.13", {"task": "prove it"}, Q))
+        "typesafe/jev-latest", {"task": "prove it"}, Q))
     assert seen["url"].endswith("/api/alpha/decisions")
     assert set(seen["json"]) == {"model", "state", "questions"}, \
         "decision models take no sampling or chat parameters"
     assert res["answers"]["needs_fleet"]["noul"] == 0.91
-    assert res["served_model"] == "typesafe/jev-1.13-20260917"
+    assert res["served_model"] == "typesafe/jev-latest-20260917"
 
 
 def test_decide_flags_substitution_and_missing_answers():
     sub = _with_fake_decisions(
         lambda url, **kw: _FakeResp(200, {"model": "someone/else", "answers": {}}),
-        lambda: o._decide_raw("typesafe/jev-1.13", "s", Q))
+        lambda: o._decide_raw("typesafe/jev-latest", "s", Q))
     assert sub["error"].startswith("[SUBSTITUTED]")
     miss = _with_fake_decisions(
-        lambda url, **kw: _FakeResp(200, {"model": "typesafe/jev-1.13", "answers": {}}),
-        lambda: o._decide_raw("typesafe/jev-1.13", "s", Q))
+        lambda url, **kw: _FakeResp(200, {"model": "typesafe/jev-latest", "answers": {}}),
+        lambda: o._decide_raw("typesafe/jev-latest", "s", Q))
     assert miss["error"].startswith("[ERROR]") and "needs_fleet" in miss["error"]
     free = _with_temp_decider("inception/mercury-decide:free", "US-CLOSED",
         lambda: _with_fake_decisions(
@@ -938,7 +939,7 @@ def test_decide_skips_states_that_overflow_context():
     def handler(url, **kw):
         return _FakeResp(200, {"model": kw["json"]["model"],
                                "answers": {"needs_fleet": {"noul": 0.5}}})
-    jev = _with_fake_decisions(handler, lambda: o._decide_raw("typesafe/jev-1.13", big, Q))
+    jev = _with_fake_decisions(handler, lambda: o._decide_raw("typesafe/jev-latest", big, Q))
     assert jev["error"].startswith("[SKIPPED]") and "trim the state" in jev["error"]
     decider = _with_fake_decisions(handler, lambda: o._decide_raw("perplexity/pplx-decider-latest", big, Q))
     assert "answers" in decider, "the 262K Decider takes the long state"
@@ -947,7 +948,7 @@ def test_decide_skips_states_that_overflow_context():
 def test_decide_without_key_is_skipped_not_raised():
     key = os.environ.pop("OPENROUTER_API_KEY", None)
     try:
-        assert o._decide_raw("typesafe/jev-1.13", "s", Q)["error"].startswith("[SKIPPED]")
+        assert o._decide_raw("typesafe/jev-latest", "s", Q)["error"].startswith("[SKIPPED]")
     finally:
         if key is not None:
             os.environ["OPENROUTER_API_KEY"] = key
@@ -964,7 +965,7 @@ def _with_temp_decider(slug, klass, fn):
 
 def test_panel_refuses_single_class():
     err = _with_temp_decider("typesafe/jev-same-class", "US-CLOSED",
-                             lambda: o._check_panel(["typesafe/jev-1.13", "typesafe/jev-same-class"]))
+                             lambda: o._check_panel(["typesafe/jev-latest", "typesafe/jev-same-class"]))
     assert err and "single-class" in err
     assert o._check_panel(list(o._DEFAULT_PANEL)) is None
 
@@ -976,52 +977,8 @@ def test_agreement_is_mechanical():
     assert not o._agreement({"type": "score", "score": 0.2}, {"type": "score", "score": 1.5})["agree"]
 
 
-def test_compare_cancels_position_bias():
-    """A judge that always picks slot A must come out as a tie-ish split and be
-    flagged order-inconsistent — not as a confident win for whichever candidate
-    happened to be listed first."""
-    def biased(url, **kw):
-        return _FakeResp(200, {"model": kw["json"]["model"], "answers": {"pick": {
-            "type": "choice", "choice": "a",
-            "probabilities": {"a": 0.9, "b": 0.1, "tie": 0.0}}}})
-    r = _with_fake_decisions(biased, lambda: o._compare_one(
-        "typesafe/jev-1.13", "Which is right?", "AAA", "BBB", "", "t"))
-    assert r["p_a"] == r["p_b"] == 0.5
-    assert r["order_consistent"] is False
-
-    def honest(url, **kw):
-        a_is_good = kw["json"]["state"]["candidate_a"] == "GOOD"
-        return _FakeResp(200, {"model": kw["json"]["model"], "answers": {"pick": {
-            "type": "choice", "choice": "a" if a_is_good else "b",
-            "probabilities": {"a": 0.8, "b": 0.2, "tie": 0.0} if a_is_good
-            else {"a": 0.2, "b": 0.8, "tie": 0.0}}}})
-    r = _with_fake_decisions(honest, lambda: o._compare_one(
-        "typesafe/jev-1.13", "Which is right?", "BAD", "GOOD", "", "t"))
-    assert r["winner"] == "b" and r["p_b"] == 0.8 and r["order_consistent"] is True
 
 
-def test_overrides_are_logged_and_counted():
-    import tempfile
-    original = o._LOG_PATH
-    with tempfile.TemporaryDirectory() as d:
-        o._LOG_PATH = o.Path(d) / "log.jsonl"
-        try:
-            assert o.log_override("t1", "nonsense", "x", "y", "z").startswith("[ERROR]")
-            assert o.log_override("t1", "gate", "", "", "").startswith("[ERROR]")
-            assert "ratification" in o.log_override("t1", "ratify", "FAIL p=0.2",
-                                                    "shipped", "check misread the spec")
-            o.log_override("t2", "gate", "answer directly p=0.9", "dispatched",
-                           "user explicitly asked for the fleet")
-            o._log_event({"type": "dispatch", "ts": "x", "task_id": "t2",
-                          "model": "openai/gpt-terra-latest", "klass": "US-CLOSED",
-                          "mode": "sync", "outcome": "OK",
-                          "served_model": "openai/gpt-6.2-terra-20261120"})
-            stats = json.loads(o.fleet_stats())
-            assert stats["claude_overrides_of_bench"] == {"gate": 1, "ratify": 1}
-            assert stats["per_model"]["openai/gpt-terra-latest"]["served_models"] == \
-                ["openai/gpt-6.2-terra-20261120"]
-        finally:
-            o._LOG_PATH = original
 
 
 def test_skill_names_every_registry_model():
@@ -1033,17 +990,15 @@ def test_skill_names_every_registry_model():
         card = z.read("orchestra/references/fleet-card.md").decode("utf-8")
         skill = z.read("orchestra/SKILL.md").decode("utf-8")
     for ref in ("fleet-card.md", "dispatch-protocol.md", "verification.md",
-                "evidence-base.md", "decision-bench.md", "governance.md",
-                "research-alignment.md", "memory.md", "dynamic-fleet.md"):
+                "decision-bench.md", "memory.md", "swarm.md"):
         assert f"orchestra/references/{ref}" in names, ref
         assert f"references/{ref}" in skill, f"SKILL.md does not index {ref}"
     for mid in list(o._MODELS) + list(o._DECIDERS):
         assert f"`{mid}`" in card, f"`{mid}` is in the server registry but not in fleet-card.md"
     assert "glm-5.3-prime" not in card.split("## History", 1)[0].lower(), \
         "GLM-5.3-Prime was reverted in v17; only the history section may mention it"
-    routing = card.split("## Routing", 1)[1].split("\n## ", 1)[0]
     for dead in ("Kimi K3 ", "Grok 4.6", "grok-4.6", "Gemini 3.7", "gemini-3.7"):
-        assert dead not in routing, f"{dead} still appears in the routing table"
+        assert dead not in card, f"{dead} still appears in the fleet card"
     head = skill.split("---", 2)[1]
     for dead in ("Kimi K3 ", "Grok 4.6", "grok-4.6", "Gemini 3.7", "gemini-3.7"):
         assert dead not in head, f"SKILL.md frontmatter still names {dead}"
@@ -1087,14 +1042,14 @@ def test_call_model_end_to_end_with_structured_brief():
 
 def test_panel_end_to_end_reports_cross_class_agreement():
     def handler(url, **kw):
-        p = 0.92 if kw["json"]["model"] == "typesafe/jev-1.13" else 0.88
+        p = 0.92 if kw["json"]["model"] == "typesafe/jev-latest" else 0.88
         return _FakeResp(200, {"model": kw["json"]["model"],
                                "answers": {"needs_fleet": {"noul": p}}})
     res = json.loads(_with_fake_decisions(handler, lambda: o.decide_panel(
         {"task": "x"}, Q)))
     assert res["agreement"]["needs_fleet"]["cross_class_agree"] is True, res
     bad = json.loads(_with_temp_decider("typesafe/jev-same-class", "US-CLOSED",
-        lambda: o.decide_panel({"task": "x"}, Q, ["typesafe/jev-1.13", "typesafe/jev-same-class"])))
+        lambda: o.decide_panel({"task": "x"}, Q, ["typesafe/jev-latest", "typesafe/jev-same-class"])))
     assert "single-class" in bad["error"]
 
 
@@ -1297,14 +1252,6 @@ def test_thinker_role_and_plan_contract_render():
     assert err and "work_type" in err
 
 
-def test_routing_prior_covers_every_work_type_with_real_models():
-    assert set(o._ROUTING_PRIOR) == set(o._WORK_TYPES)
-    for wt, (primary, partner) in o._ROUTING_PRIOR.items():
-        assert primary in o._MODELS, wt
-        if partner:
-            assert partner in o._MODELS and \
-                o._MODELS[partner]["klass"] != o._MODELS[primary]["klass"], \
-                f"{wt}: the partner must be cross-class"
 
 
 # ---------------------------------------------------------------------------
@@ -1336,61 +1283,12 @@ def _with_temp_log(fn):
             o._LOG_PATH = original
 
 
-def test_log_outcome_records_basis():
-    def run(path):
-        assert "[ERROR]" in o.log_outcome("t", "glm-5.3", "CORRECT", basis="vibes")
-        assert "(L1)" in o.log_outcome("t", "glm-5.3", "OVERTURNED_BY_L1", basis="JUDGED"), \
-            "an L1 overturn is always basis L1"
-        assert "(JUDGED)" in o.log_outcome("t2", "glm-5.3", "CORRECT")
-        rows = [json.loads(x) for x in open(path, encoding="utf-8")]
-        assert [r["basis"] for r in rows] == ["L1", "JUDGED"]
-    _with_temp_log(run)
 
 
-def test_route_evidence_needs_a_measured_margin_to_override_the_prior():
-    def run(path):
-        _seed_outcomes(path, "swe", "glm-5.3", 10, 5)                   # prior primary 50%
-        _seed_outcomes(path, "swe", "openai/gpt-terra-latest", 10, 9)   # measured 90%
-        r = json.loads(o.route_evidence("swe"))
-        assert r["recommendation"]["model"] == "openai/gpt-terra-latest"
-        assert r["recommendation"]["source"] == "measured"
-        assert r["measured"]["glm-5.3"]["rate_source"] == "verified"
-        assert "deepseek-v4-pro" in r["explore"]
-    _with_temp_log(run)
-
-    def close_race(path):
-        _seed_outcomes(path, "swe", "glm-5.3", 10, 8)
-        _seed_outcomes(path, "swe", "openai/gpt-terra-latest", 10, 8)
-        r = json.loads(o.route_evidence("swe"))
-        assert r["recommendation"] == {"model": "glm-5.3", "source": "prior",
-                                       "why": r["recommendation"]["why"]}
-    _with_temp_log(close_race)
-
-    def thin(path):
-        _seed_outcomes(path, "swe", "openai/gpt-terra-latest", 9, 9)    # below the minimum
-        r = json.loads(o.route_evidence("swe"))
-        assert r["recommendation"]["source"] == "prior"
-        assert r["measured"]["openai/gpt-terra-latest"]["rate"] is None
-    _with_temp_log(thin)
 
 
-def test_route_evidence_excludes_adversarial_and_barred_verifiers():
-    def run(path):
-        _seed_outcomes(path, "factual", "glm-5.3", 10, 2, mode="adversarial")
-        r = json.loads(o.route_evidence("factual", role="verifier"))
-        assert r["measured"]["glm-5.3"]["verdicts"] == 0, "adversarial verdicts are excluded"
-        assert "deepseek-v4.1-flash" not in r["measured"], "barred verifiers are not eligible"
-        assert json.loads(o.route_evidence("nonsense"))["error"].startswith("[ERROR]")
-    _with_temp_log(run)
 
 
-def test_fleet_stats_reports_by_work_type():
-    def run(path):
-        _seed_outcomes(path, "algorithmic", "deepseek-v4-pro", 10, 7)
-        stats = json.loads(o.fleet_stats())
-        cell = stats["by_work_type"]["algorithmic"]["deepseek-v4-pro"]
-        assert cell["verdicts"] == 10 and cell["rate"] == 0.7
-    _with_temp_log(run)
 
 
 # ---------------------------------------------------------------------------
@@ -1493,33 +1391,22 @@ def test_memory_review_refuses_unfit_models():
 
 
 # ---------------------------------------------------------------------------
-# v18 — dynamic fleet: any OpenRouter model, by name
+# OpenRouter spec lookup (ceilings)
 # ---------------------------------------------------------------------------
 
 def _fleet_sandbox(fn):
-    """Reset everything a guest can touch — extra registry entries, the discovery cache,
-    the persisted-fleet file, load notes — before AND after, so no test inherits state."""
+    """Reset the discovery and ceiling caches before AND after, so no test inherits state."""
     def reset():
-        for reg, built in ((o._MODELS, o._BUILTIN), (o._DECIDERS, o._BUILTIN_DECIDERS)):
-            for k in [k for k in reg if k not in built]:
-                del reg[k]
         o._DISCOVER_CACHE.clear()
         o._CEILING_STATE.clear()
-        del o._EXTRA_NOTES[:]
-        try:
-            os.remove(o._EXTRA_PATH)
-        except FileNotFoundError:
-            pass
 
     def wrapper():
         reset()
-        was, o._DYNAMIC = o._DYNAMIC, True      # these tests exercise the mechanism ON
         try:
             return fn()
         finally:
-            o._DYNAMIC = was
             reset()
-    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
+    wrapper.__name__ = fn.__name__
     return wrapper
 
 
@@ -1569,13 +1456,6 @@ def _get_by_slug(table):
 GUEST = "meta/muse-spark-9"
 
 
-def test_slug_shapes():
-    for ok in ("meta/muse-spark-9", "openai/gpt-terra-latest", "~openai/gpt-terra-latest",
-               "inception/mercury-decide:free", "z-ai/glm-5.3-prime", "meta/muse-spark-9-contributor"):
-        assert o._SLUG.match(ok), ok
-    for bad in ("deepseek-v4-pro", "glm-5.3", "", "meta/", "/muse", "Meta Muse/spark",
-                "a/b/c", "meta/muse spark", "../etc/passwd", 'x/y"; drop'):
-        assert not o._SLUG.match(bad), bad
 
 
 @_fleet_sandbox
@@ -1615,127 +1495,16 @@ def test_discovery_failures_are_clear_and_never_cached():
     assert not o._DISCOVER_CACHE, "failures must not be cached"
 
 
-@_fleet_sandbox
-def test_guest_budget_is_bounded_by_ceiling_cap_and_worst_case_cost():
-    cap, usd = o._GUEST_MAX_OUT, o._GUEST_MAX_USD
-    o._GUEST_MAX_OUT, o._GUEST_MAX_USD = 32_000, 2.0
-    try:
-        f = lambda **kw: {"declared_out": None, "price_out": 4.25e-06, **kw}
-        assert o._guest_budget(f()) == (32_000, round(32_000 * 4.25e-06, 4))
-        assert o._guest_budget(f(declared_out=8_192))[0] == 8_192, "declared ceiling binds"
-        assert o._guest_budget(f(price_out=1e-4))[0] == 20_000, "$2 / $100 per M = 20,000"
-        assert o._guest_budget(f(price_out=1e-2))[0] == 1_024, "never below the floor"
-        assert o._guest_budget(f(price_out=0.0)) == (32_000, 0.0), "free models: no cost cap"
-        assert o._guest_budget(f(price_out=None)) == (16_000, None), "no price -> flat budget"
-    finally:
-        o._GUEST_MAX_OUT, o._GUEST_MAX_USD = cap, usd
 
 
-@_fleet_sandbox
-def test_unknown_slug_is_admitted_as_a_guest_on_first_mention():
-    handler = _get_by_slug({GUEST: _endpoints_body(out=None)})
-    assert _with_fake_get(handler, lambda: o._admit_model(GUEST)) is None
-    e = o._MODELS[GUEST]
-    assert e["extra"] and e["discovered"] and not e["persisted"] and not e["may_verify"]
-    assert e["klass"] == "META-CLOSED" and e["provider"] == "openrouter" and e["pin"] is None
-    assert e["reasoning"] is True and e["max_out"] == 32_000
-    assert e["worst_usd"] == round(32_000 * 4.25e-06, 4) and e["data_risk"] == ""
-    assert _with_fake_get(handler, lambda: o._admit_model(GUEST)) is None
-    assert handler.calls == [GUEST], "an admitted guest is not looked up again"
-    assert o._source(GUEST) == "guest" and o._source("glm-5.3") == "builtin"
-    assert o._guest_class("z-ai/glm-5.4") == "CN-OW" and o._guest_class("openai/x") == "US-CLOSED"
-    assert o._guest_class("acme/model-1") == "GUEST-acme", "an unknown lab gets its own class"
-    assert o._guest_class("meta/anything") == "META-CLOSED"
 
 
-@_fleet_sandbox
-def test_admission_failures_register_nothing():
-    text_model = _endpoints_body("a/text")
-    decision_model = _endpoints_body("typesafe/jev-9", modality="text->decisions",
-                                     outputs=("decisions",))
-    image_model = _endpoints_body("a/img", outputs=("image",))
-    handler = _get_by_slug({"a/text": text_model, "typesafe/jev-9": decision_model,
-                            "a/img": image_model})
-
-    def attempts():
-        return {"no-slash": o._admit_model("kimi"),
-                "missing": o._admit_model("meta/nope"),
-                "decision-as-generator": o._admit_model("typesafe/jev-9"),
-                "non-text": o._admit_model("a/img"),
-                "text-as-decider": o._admit_decider("a/text")}
-    r = _with_fake_get(handler, attempts)
-    assert "unknown model 'kimi'" in r["no-slash"] and "author/name" in r["no-slash"]
-    assert "not found" in r["missing"]
-    assert "decision model" in r["decision-as-generator"] and "decide" in r["decision-as-generator"]
-    assert "does not output text" in r["non-text"]
-    assert "text model" in r["text-as-decider"] and "call_model" in r["text-as-decider"]
-    assert set(o._MODELS) == set(o._BUILTIN) and set(o._DECIDERS) == set(o._BUILTIN_DECIDERS)
-    no_key = _with_fake_get(handler, lambda: o._admit_model("a/text"), key=None)
-    assert no_key.startswith("[SKIPPED]") and "a/text" not in o._MODELS
 
 
-def test_guest_provenance_demands_the_requested_model_not_a_lookalike():
-    ok = lambda served, wire: o._served_ok(served, wire)
-    assert ok("meta/muse-spark-9", GUEST)
-    assert ok("meta/muse-spark-9-20260902", GUEST) and ok("meta/muse-spark-9-2026-09-02", GUEST)
-    assert not ok("meta/muse-spark-9-contributor", GUEST), \
-        "the contributor tier is a different product on different data terms"
-    assert not ok("meta/muse-spark-1.2", GUEST) and not ok("other/muse-spark-1.3", GUEST)
-    assert ok("muse-spark-9", GUEST), "a tail-only served name is accepted"
-    assert ok("openai/gpt-6.2-terra-20261120", "~openai/gpt-terra-latest")
-    assert not ok("anthropic/claude-x", "~openai/gpt-terra-latest")
-    assert ok("inception/mercury-decide", "inception/mercury-decide:free")
-    cfg = {"extra": True, "provider": "openrouter", "api_id": None}
-    bad = o._check_provenance({"model": "meta/muse-spark-9-contributor"}, GUEST, cfg)
-    assert bad and bad.startswith("[SUBSTITUTED]")
-    assert o._check_provenance({"model": "meta/muse-spark-9"}, GUEST, cfg) is None
 
 
-@_fleet_sandbox
-def test_guests_hold_no_factual_role_until_added_with_may_verify():
-    handler = _get_by_slug({GUEST: _endpoints_body()})
-    _with_fake_get(handler, lambda: o._admit_model(GUEST))
-    for role, contract in (("verifier", {"name": "verifier_v1"}),
-                           ("memory_keeper", {"name": "memory_ops_v1"})):
-        _, err = o._validate_brief({"role": role, "instruction": "x",
-                                    "output_contract": contract}, GUEST)
-        assert err and f"may not act as a {role}" in err and "unvetted guest" in err, err
-    for role in ("generator", "critic", "extractor", "thinker", "synthesizer"):
-        _, err = o._validate_brief({"role": role, "instruction": "x",
-                                    "output_contract": {"format": "text"}}, GUEST)
-        assert err is None, (role, err)
-    assert json.loads(o.memory_review("t", "n", model=GUEST))["status"] == "failed"
-    assert o._verify_bar(GUEST) and o._verify_bar("deepseek-v4.1-flash") and not o._verify_bar("glm-5.3")
-    assert [r["may_verify_facts"] for r in json.loads(o.list_fleet())["fleet"]
-            if r["model"] == GUEST] == [False]
-    o._MODELS[GUEST]["may_verify"] = True
-    _, err = o._validate_brief({"role": "verifier", "instruction": "x",
-                                "output_contract": {"name": "verifier_v1"}}, GUEST)
-    assert err is None
-    r = json.loads(_with_fake_get(handler, lambda: o.route_evidence("factual", role="verifier")))
-    assert GUEST in r["measured"]
 
 
-@_fleet_sandbox
-def test_data_risk_variants_refuse_sensitive_context():
-    handler = _get_by_slug({GUEST + "-contributor": _endpoints_body(GUEST + "-contributor"),
-                            "a/free-one:free": _endpoints_body("a/free-one:free", price_in="0",
-                                                               price_out="0")})
-    _with_fake_get(handler, lambda: (o._admit_model(GUEST + "-contributor"),
-                                     o._admit_model("a/free-one:free")))
-    assert "contributor tier" in o._MODELS[GUEST + "-contributor"]["data_risk"]
-    assert "free endpoint" in o._MODELS["a/free-one:free"]["data_risk"]
-    assert o._data_risk(GUEST) == "" and o._data_risk("openai/gpt-x") == ""
-    sensitive = {"role": "generator", "instruction": "x", "output_contract": {"format": "text"},
-                 "context": [{"id": "doc", "content": "payroll", "sensitive": True}]}
-    plain = dict(sensitive, context=[{"id": "doc", "content": "public text"}])
-    for slug in (GUEST + "-contributor", "a/free-one:free"):
-        _, err = o._validate_brief(sensitive, slug)
-        assert err and "marked sensitive" in err, err
-        assert o._validate_brief(plain, slug)[1] is None
-    assert o._validate_brief(sensitive, "glm-5.3")[1] is None, "no risk, no refusal"
-    xml = o._render_brief(o._validate_brief(sensitive, "glm-5.3")[0])[1]["content"]
-    assert "sensitive" not in xml, "the flag is metadata, never rendered"
 
 
 def _stream_post(content, served="meta/muse-spark-9", sent=None):
@@ -1756,56 +1525,12 @@ def _stream_post(content, served="meta/muse-spark-9", sent=None):
     return post
 
 
-@_fleet_sandbox
-def test_a_guest_runs_end_to_end_with_no_setup():
-    handler = _get_by_slug({GUEST: _endpoints_body(out=None, supported=("max_tokens", "reasoning"))})
-    sent = {}
-    brief = {"role": "generator", "work_type": "agentic", "instruction": "Say ok.",
-             "output_contract": {"format": "text"}}
-
-    def run(served="meta/muse-spark-9"):
-        original = requests.post
-        requests.post = _stream_post("ok", served, sent)
-        try:
-            return json.loads(o.call_model(GUEST, brief))
-        finally:
-            requests.post = original
-    out = _with_fake_get(handler, run)
-    assert out["outcome"] == "OK" and out["content"] == "ok" and out["class"] == "META-CLOSED"
-    assert sent["model"] == GUEST and sent["max_tokens"] == 32_000 and sent["stream"] is True
-    assert "provider" not in sent, "a guest is unpinned: default routing, served host logged"
-    assert sent["reasoning"] == {"effort": "high"}
-    assert sent["_url"].endswith("/v1/chat/completions")
-    row = [json.loads(x) for x in open(o._LOG_PATH, encoding="utf-8") if out["task_id"] in x][-1]
-    assert row["source"] == "guest" and row["work_type"] == "agentic"
-    assert row["served_provider"] == "Meta" and row["klass"] == "META-CLOSED"
-    swapped = _with_fake_get(handler, lambda: run("meta/muse-spark-9-contributor"))
-    assert swapped["outcome"] == "SUBSTITUTED", swapped
-    assert swapped["content"].startswith("[SUBSTITUTED]") and "contributor" in swapped["content"]
-    assert swapped["content"] != "ok", "the lookalike tier's text must not be returned as content"
-    stats = json.loads(o.fleet_stats())
-    assert stats["per_model"][GUEST]["source"] == "guest"
 
 
 @_fleet_sandbox
 @_fixed_ceilings
-def test_reasoning_param_is_sent_only_when_the_model_supports_it():
-    handler = _get_by_slug({"a/plain": _endpoints_body("a/plain", supported=("max_tokens",))})
-    _with_fake_get(handler, lambda: o._admit_model("a/plain"))
-    assert o._MODELS["a/plain"]["reasoning"] is False
+def test_reasoning_param_is_sent_to_core_openrouter_models():
     original_post, original_key = requests.post, os.environ.get("OPENROUTER_API_KEY")
-    sent = {}
-    try:
-        os.environ["OPENROUTER_API_KEY"] = "k"
-        requests.post = _stream_post("hi", "a/plain", sent)
-        o._call("a/plain", [{"role": "user", "content": "t"}])
-    finally:
-        requests.post = original_post
-        if original_key is None:
-            os.environ.pop("OPENROUTER_API_KEY", None)
-        else:
-            os.environ["OPENROUTER_API_KEY"] = original_key
-    assert "reasoning" not in sent and sent["model"] == "a/plain"
     sent2 = {}
     try:
         os.environ["OPENROUTER_API_KEY"] = "k"
@@ -1820,286 +1545,34 @@ def test_reasoning_param_is_sent_only_when_the_model_supports_it():
     assert sent2["reasoning"] == {"effort": "high"}, "core OpenRouter models still send it"
 
 
-@_fleet_sandbox
-def test_guests_work_in_workflows_councils_and_adversarial_pairs():
-    table = {GUEST: _endpoints_body(), "meta/other-model": _endpoints_body("meta/other-model")}
-    handler = _get_by_slug(table)
-    fleet = _FakeFleet({"glm-5.3": "from glm", GUEST: "from muse",
-                        "openai/gpt-terra-latest": '{"verdict": "PASS", "defects": []}'})
-
-    def run():
-        plan, err = o._validate_workflow({"steps": [
-            {"id": "draft", "model": GUEST, "brief": _brief(work_type="agentic")},
-            {"id": "review", "model": "openai/gpt-terra-latest",
-             "brief": _brief("critic", ["draft"], {"name": "critic_v1"})}]})
-        assert err is None, err
-        wf = json.loads(_with_fake_fleet(fleet, lambda: o._run_workflow(plan, "wf-guest")))
-        par = json.loads(_with_fake_fleet(fleet, lambda: o._run_parallel(
-            models=("glm-5.3", GUEST), brief=_brief(), task_id="par-guest")))
-        adv = _with_fake_fleet(fleet, lambda: o._run_adversarial(
-            _brief(), model_a=GUEST, model_b="glm-5.3", task_id="adv-guest"))
-        same = o._run_adversarial(_brief(), model_a=GUEST, model_b="meta/other-model")
-        return wf, par, adv, same
-    wf, par, adv, same = _with_fake_get(handler, run)
-    assert [st["model"] for st in wf["steps"]] == [GUEST, "openai/gpt-terra-latest"]
-    assert par["results"][GUEST]["class"] == "META-CLOSED"
-    assert json.loads(adv)["pair"] == {GUEST: "META-CLOSED", "glm-5.3": "CN-OW"}
-    assert same.startswith("[ERROR]") and "cross-class" in same.lower(), \
-        "two guests from one lab are one class, so they cannot cross-check each other"
-    assert any(c["model"] == GUEST for c in fleet.calls)
 
 
-@_fleet_sandbox
-def test_fleet_probe_reports_without_registering_or_spending():
-    handler = _get_by_slug({GUEST: _endpoints_body(out=None),
-                            "typesafe/jev-9": _endpoints_body("typesafe/jev-9",
-                                                              modality="text->decisions",
-                                                              outputs=("decisions",))})
-    out = json.loads(_with_fake_get(handler, lambda: o.fleet_probe(GUEST)))
-    assert out["registered"] is False and out["usable_as_this_kind"] is True
-    w = out["would_run_as"]
-    assert w["class"] == "META-CLOSED" and w["max_output_tokens"] == 32_000
-    assert w["roles_barred"] == ["verifier", "memory_keeper"] and w["reasoning_param_sent"] is True
-    assert out["facts"]["price_out_per_m"] == 4.25 and out["facts"]["context_tokens"] == 1_048_576
-    assert GUEST not in o._MODELS, "probing registers nothing"
-    wrong = json.loads(_with_fake_get(handler, lambda: o.fleet_probe("typesafe/jev-9")))
-    assert wrong["usable_as_this_kind"] is False and "decider" in wrong["problem"]
-    right = json.loads(_with_fake_get(handler, lambda: o.fleet_probe("typesafe/jev-9", "decider")))
-    assert right["usable_as_this_kind"] is True and "max_output_tokens" not in right["would_run_as"]
-    assert json.loads(o.fleet_probe("glm-5.3"))["source"] == "builtin"
-    assert "error" in json.loads(o.fleet_probe("nonsense"))
-    assert "error" in json.loads(o.fleet_probe(GUEST, kind="robot"))
 
 
-@_fleet_sandbox
-def test_fleet_add_persists_survives_a_restart_and_fleet_remove_undoes_it():
-    handler = _get_by_slug({GUEST: _endpoints_body()})
-    added = json.loads(_with_fake_get(handler, lambda: o.fleet_add(GUEST, note="trial")))
-    assert added["added"] == GUEST and added["class"] == "META-CLOSED"
-    assert added["may_verify_facts"] is False and "warning" not in added
-    saved = json.load(open(o._EXTRA_PATH, encoding="utf-8"))
-    assert saved["generators"][GUEST] == {"may_verify": False, "note": "trial"}
-    assert o._source(GUEST) == "added"
-
-    del o._MODELS[GUEST]                          # simulate a new process
-    o._DISCOVER_CACHE.clear()
-    o._load_extras()
-    assert o._MODELS[GUEST]["discovered"] is False and o._MODELS[GUEST]["persisted"] is True
-    try:
-        o._resolve(GUEST)
-        raise AssertionError("an unlooked-up saved entry must not be callable")
-    except KeyError as e:
-        assert "not been looked up" in str(e)
-    assert "not been looked up" in o._call(GUEST, [{"role": "user", "content": "t"}])
-    listed = json.loads(o.list_fleet())
-    assert GUEST in listed["dynamic_fleet"]["added"]
-    assert _with_fake_get(handler, lambda: o._admit_model(GUEST)) is None
-    assert o._MODELS[GUEST]["discovered"] and o._MODELS[GUEST]["persisted"]
-    assert o._MODELS[GUEST]["note"] == "trial", "the saved note survives the round trip"
-
-    gone = json.loads(o.fleet_remove(GUEST))
-    assert gone == {"removed": GUEST, "as": ["generator"], "was_saved": True}
-    assert GUEST not in o._MODELS
-    assert json.load(open(o._EXTRA_PATH, encoding="utf-8")) == {"generators": {}, "deciders": {}}
-    assert "error" in json.loads(o.fleet_remove(GUEST))
 
 
-@_fleet_sandbox
-def test_core_fleet_is_fixed_and_fleet_add_validates():
-    for core in ("glm-5.3", "deepseek-v4-pro", "openai/gpt-terra-latest", "typesafe/jev-1.13"):
-        assert "core fleet member" in json.loads(o.fleet_remove(core))["error"]
-    assert "already a core" in json.loads(o.fleet_add("openai/gpt-terra-latest"))["error"]
-    assert "not an OpenRouter slug" in json.loads(o.fleet_add("glm-5.3-prime"))["error"]
-    assert json.loads(_with_fake_get(_get_by_slug({}), lambda: o.fleet_add("meta/nope")))["error"]
-    no_key = json.loads(_with_fake_get(_get_by_slug({GUEST: _endpoints_body()}),
-                                       lambda: o.fleet_add(GUEST), key=None))
-    assert no_key["error"].startswith("[SKIPPED]") and GUEST not in o._MODELS
-    mismatch = _get_by_slug({"typesafe/jev-9": _endpoints_body(
-        "typesafe/jev-9", modality="text->decisions", outputs=("decisions",))})
-    err = json.loads(_with_fake_get(mismatch, lambda: o.fleet_add("typesafe/jev-9")))["error"]
-    assert "not a text model" in err
-    assert not os.path.exists(o._EXTRA_PATH), "a failed add must not write the file"
-    assert set(o._MODELS) == set(o._BUILTIN)
 
 
-@_fleet_sandbox
-def test_a_saved_entry_whose_lookup_fails_stays_uncallable():
-    with open(o._EXTRA_PATH, "w", encoding="utf-8") as f:
-        json.dump({"generators": {GUEST: {"may_verify": False}}}, f)
-    o._load_extras()
-    err = _with_fake_get(_get_by_slug({}), lambda: o._admit_model(GUEST))
-    assert "not found" in err
-    assert o._MODELS[GUEST]["discovered"] is False
-    assert o._MODELS[GUEST]["max_out"] == 16_000, "the provisional budget is a placeholder"
-    assert "not been looked up" in o._call(GUEST, [{"role": "user", "content": "t"}])
-    out = json.loads(_with_fake_get(_get_by_slug({}), lambda: o.call_model(GUEST, BRIEF)))
-    assert "not found" in out["error"]
 
 
-@_fleet_sandbox
-def test_invalid_fleet_file_entries_are_ignored_and_reported():
-    with open(o._EXTRA_PATH, "w", encoding="utf-8") as f:
-        json.dump({"generators": {"not a slug": {}, "glm-5.3": {}, "ok/model": {},
-                                  "bad/decl": "x"}, "deciders": {"nope": {}}}, f)
-    o._load_extras()
-    assert "ok/model" in o._MODELS and "not a slug" not in o._MODELS
-    assert len(o._EXTRA_NOTES) == 4, o._EXTRA_NOTES
-    del o._EXTRA_NOTES[:]
-    with open(o._EXTRA_PATH, "w", encoding="utf-8") as f:
-        f.write("{ not json")
-    o._load_extras()
-    assert o._EXTRA_NOTES and "could not read" in o._EXTRA_NOTES[0]
-    assert json.loads(o.list_fleet())["dynamic_fleet"]["load_notes"]
 
 
-@_fleet_sandbox
-def test_decision_model_guests_join_the_bench_by_name():
-    jev9 = _endpoints_body("typesafe/jev-9", ctx=64_000, price_in="0.00000004", price_out="0",
-                           modality="text->decisions", outputs=("decisions",))
-    handler = _get_by_slug({"typesafe/jev-9": jev9})
-    seen = {}
-
-    def post(url, **kw):
-        seen["json"], seen["url"] = kw["json"], url
-        return _FakeResp(200, {"model": "typesafe/jev-9", "answers": {"needs_fleet": {"noul": 0.8}}})
-    original = requests.post
-    requests.post = post
-    try:
-        res = _with_fake_get(handler, lambda: o._decide_raw("typesafe/jev-9", {"t": "x"}, Q))
-    finally:
-        requests.post = original
-    assert "answers" in res and seen["url"].endswith("/api/alpha/decisions")
-    e = o._DECIDERS["typesafe/jev-9"]
-    assert e["extra"] and e["ctx"] == 64_000 and e["klass"] == "US-CLOSED" and e["seat"] == "guest"
-    assert o._source("typesafe/jev-9") == "guest"
-    assert o._check_panel(["typesafe/jev-9", "perplexity/pplx-decider-latest"]) is None, "cross-class"
-    assert "single-class" in o._check_panel(["typesafe/jev-9", "typesafe/jev-1.13"])
-    assert json.loads(o.fleet_remove("typesafe/jev-9"))["as"] == ["decider"]
-    assert "typesafe/jev-9" not in o._DECIDERS
 
 
-@_fleet_sandbox
-def test_route_evidence_measures_guests_and_offers_unmeasured_ones_for_exploration():
-    with open(o._EXTRA_PATH, "w", encoding="utf-8") as f:
-        json.dump({"generators": {GUEST: {}}}, f)
-    o._load_extras()                                  # saved, never looked up
-    r = json.loads(o.route_evidence("agentic"))
-    assert GUEST in r["explore"], "an unmeasured saved model is how a trial ever starts"
-    assert r["recommendation"]["source"] == "prior"
-
-    def seeded(path):
-        _seed_outcomes(path, "agentic", GUEST, 10, 10)
-        _seed_outcomes(path, "agentic", "glm-5.3", 10, 6)
-        rr = json.loads(o.route_evidence("agentic"))
-        assert rr["recommendation"]["model"] == GUEST and rr["recommendation"]["source"] == "measured"
-        assert rr["measured"][GUEST]["rate"] == 1.0
-    _with_temp_log(seeded)
 
 
-@_fleet_sandbox
-def test_history_of_unregistered_models_still_counts_toward_ceilings_and_stats():
-    """A guest used last week is not registered today, but its rows are still the task's
-    dispatches (ceiling) and its verdicts are still evidence (stats)."""
-    def run(path):
-        assert "meta/long-gone" not in o._MODELS
-        with open(path, "a", encoding="utf-8") as f:
-            for i in range(3):
-                f.write(json.dumps({"type": "dispatch", "task_id": "wf-hist",
-                                    "model": "meta/long-gone", "provider": "openrouter",
-                                    "klass": "US-CLOSED", "mode": "workflow",
-                                    "outcome": "OK", "work_type": "swe"}) + "\n")
-            f.write(json.dumps({"type": "dispatch", "task_id": "wf-hist",
-                                "model": "typesafe/jev-1.13", "provider": "openrouter-decisions",
-                                "klass": "US-CLOSED", "mode": "decide", "outcome": "OK",
-                                "work_type": "swe"}) + "\n")
-        assert o._dispatches_logged("wf-hist") == 3, \
-            "unregistered models count; decision calls never do"
-        _seed_outcomes(path, "swe", "meta/long-gone", 10, 9, tag="h")
-        table = o._work_type_table(o._read_log()["dispatches"], o._read_log()["outcomes"])
-        assert table["swe"]["meta/long-gone"]["verdicts"] == 10
-        assert "typesafe/jev-1.13" not in table["swe"], "decision calls carry no generator verdict"
-        cell = json.loads(o.fleet_stats())["by_work_type"]["swe"]["meta/long-gone"]
-        assert cell["rate"] == 0.9
-    _with_temp_log(run)
 
 
-def test_committed_fleet_file_is_valid_and_the_research_doc_exists():
-    here = os.path.dirname(os.path.abspath(o.__file__))
-    data = json.load(open(os.path.join(here, "fleet_extra.json"), encoding="utf-8"))
-    with zipfile.ZipFile(os.path.join(here, "orchestra.skill")) as z:
-        dyn = z.read("orchestra/references/dynamic-fleet.md").decode("utf-8")
-    assert set(data) == {"generators", "deciders"}
-    for kind in ("generators", "deciders"):
-        for slug, decl in data[kind].items():
-            assert o._SLUG.match(slug), slug
-            assert slug not in o._BUILTIN and slug not in o._BUILTIN_DECIDERS, \
-                f"{slug} is a core model; it does not belong in fleet_extra.json"
-            assert isinstance(decl, dict)
-    for tool in ("fleet_probe", "fleet_add", "fleet_remove", "ORCHESTRA_DYNAMIC_FLEET"):
-        assert tool in dyn, f"dynamic-fleet.md does not explain {tool}"
-    for heading in ("## Status", "## Architecture", "## Pros", "## Cons", "## Alternatives",
-                    "## How to research it"):
-        assert heading in dyn, f"dynamic-fleet.md lost its {heading!r} section"
 
 
 # ---------------------------------------------------------------------------
 # v18.1 — the mechanism ships OFF; Muse Spark is an ordinary core entry
 # ---------------------------------------------------------------------------
 
-def test_dynamic_fleet_is_off_by_default_and_refuses_everything_that_needs_it():
-    assert o._DYNAMIC is False
-
-    def no_network(url, **kw):
-        raise AssertionError("nothing may be looked up while the dynamic fleet is off")
-    original_get = requests.get
-    requests.get = no_network
-    try:
-        err = o._admit_model("meta/some-new-model")
-        assert err.startswith("[ERROR]") and "switched off" in err
-        assert "ORCHESTRA_DYNAMIC_FLEET" in err and "registry entry" in err
-        assert "switched off" in o._admit_decider("a/some-decider")
-        assert "switched off" in json.loads(o.call_model("meta/some-new-model", BRIEF))["error"]
-        started = json.loads(o.orchestra_start("model", BRIEF, model="meta/some-new-model"))
-        assert started["status"] == "failed" and "switched off" in started["error"]
-        _, werr = o._validate_workflow({"steps": [
-            {"id": "s1", "model": "meta/some-new-model", "brief": _brief()}]})
-        assert werr and "switched off" in werr
-        par = o._run_parallel(models=("glm-5.3", "meta/some-new-model"), brief=BRIEF)
-        assert par.startswith("[ERROR]") and "switched off" in par
-        for tool in (lambda: o.fleet_add("meta/some-new-model"),
-                     lambda: o.fleet_remove("meta/some-new-model")):
-            assert json.loads(tool())["error"].startswith("[DISABLED]")
-        with open(o._EXTRA_PATH, "w", encoding="utf-8") as f:
-            json.dump({"generators": {"ok/model": {}}, "deciders": {}}, f)
-        o._load_extras()
-        assert "ok/model" not in o._MODELS, "the saved-fleet file is ignored while off"
-        assert set(o._MODELS) == set(o._BUILTIN)
-    finally:
-        requests.get = original_get
-        try:
-            os.remove(o._EXTRA_PATH)
-        except FileNotFoundError:
-            pass
-    d = json.loads(o.list_fleet())["dynamic_fleet"]
-    assert d["enabled"] is False and "switched off" in d["how"]
 
 
-def test_fleet_probe_still_works_while_off_and_says_how_to_use_the_result():
-    handler = _get_by_slug({"meta/muse-spark-9": _endpoints_body("meta/muse-spark-9", out=64_000)})
-    out = json.loads(_with_fake_get(handler, lambda: o.fleet_probe("meta/muse-spark-9")))
-    assert out["usable_as_this_kind"] is True and out["dynamic_fleet_enabled"] is False
-    assert out["facts"]["declared_max_output"] == 64_000
-    assert "registry entry" in out["how"] and "ORCHESTRA_DYNAMIC_FLEET" in out["how"]
-    assert "meta/muse-spark-9" not in o._MODELS, "probing registers nothing, on or off"
 
 
-def test_core_entries_are_unaffected_by_the_switch():
-    """With the mechanism off, admitting a core model needs no lookup at all (the guard in
-    this module would fail the test if one happened)."""
-    for m in o._BUILTIN:
-        assert o._admit_model(m) is None
-    for m in o._BUILTIN_DECIDERS:
-        assert o._admit_decider(m) is None
 
 
 MUSE_CORE = "meta/muse-spark-1.3"
@@ -2123,7 +1596,7 @@ def _with_muse_auto_ceiling(fn):
 
 def test_muse_spark_is_a_plain_core_registry_entry():
     m = o._MODELS[MUSE_CORE]
-    assert MUSE_CORE in o._BUILTIN and o._source(MUSE_CORE) == "builtin"
+    assert MUSE_CORE in _CORE
     assert m["provider"] == "openrouter" and m["pin"] == "Meta" and m["exact_served"] is True
     assert not m.get("extra"), "core, not a guest"
     assert m["max_out"] == 640_000 and not m.get("auto_ceiling"), \
@@ -2143,7 +1616,6 @@ def test_muse_spark_is_a_plain_core_registry_entry():
                              lambda: o._run_adversarial(BRIEF, model_a=MUSE_CORE,
                                                         model_b="glm-5.3", task_id="adv-muse"))
     assert json.loads(cross)["pair"] == {MUSE_CORE: "META-CLOSED", "glm-5.3": "CN-OW"}
-    assert o._guest_class("meta/muse-spark-9") == "META-CLOSED", "a later Meta model joins its class"
 
 
 def test_muse_spark_provenance_is_exact_and_its_payload_is_plain():
@@ -2200,22 +1672,9 @@ def test_muse_spark_holds_no_factual_role_but_can_critique_and_generate():
     out = json.loads(o.memory_review("t", "n", model=MUSE_CORE))
     assert out["status"] == "failed" and "unvetted" in out["error"]
     row = [r for r in json.loads(o.list_fleet())["fleet"] if r["model"] == MUSE_CORE][0]
-    assert row["may_verify_facts"] is False and row["source"] == "builtin"
-    r = json.loads(o.route_evidence("agentic"))
-    assert MUSE_CORE in r["explore"], "unmeasured, so offered for exploration, never preferred"
-    assert r["recommendation"]["source"] == "prior"
-    v = json.loads(o.route_evidence("factual", role="verifier"))
-    assert MUSE_CORE not in v["measured"], "not eligible for a verifier role"
+    assert row["may_verify_facts"] is False
 
 
-def test_a_ten_verdict_record_can_make_muse_spark_the_measured_route():
-    def seeded(path):
-        _seed_outcomes(path, "agentic", MUSE_CORE, 10, 10)
-        _seed_outcomes(path, "agentic", "glm-5.3", 10, 6)
-        r = json.loads(o.route_evidence("agentic"))
-        assert r["recommendation"]["model"] == MUSE_CORE
-        assert r["recommendation"]["source"] == "measured"
-    _with_temp_log(seeded)
 
 
 # ---------------------------------------------------------------------------
@@ -2351,7 +1810,7 @@ def test_resolve_applies_the_live_ceiling_only_to_flagged_entries():
                                for wire, declared, _ in aliases.values()}})
 
     def resolve_all():
-        return {m: o._resolve(m) for m in o._BUILTIN}
+        return {m: o._resolve(m) for m in _CORE}
     cfgs = _with_fake_get(handler, resolve_all)
     assert cfgs[MUSE_CORE]["max_out"] == 128_000
     assert cfgs[MUSE_CORE]["ceiling_source"] == "live lookup"
@@ -2359,7 +1818,7 @@ def test_resolve_applies_the_live_ceiling_only_to_flagged_entries():
         "only the flagged models look anything up, and an alias is looked up by its WIRE id"
     for m, (wire, declared, budget) in aliases.items():
         assert cfgs[m]["max_out"] == budget and cfgs[m]["ceiling_source"] == "live lookup", m
-    for m in o._BUILTIN - {MUSE_CORE} - set(aliases):
+    for m in _CORE - {MUSE_CORE} - set(aliases):
         assert "ceiling_source" not in cfgs[m], m
         assert cfgs[m]["max_out"] == o._MODELS[m]["max_out"], m
 
@@ -2462,7 +1921,7 @@ def test_fleet_check_passes_a_healthy_fleet():
     assert muse["budget"] == 128_000 and muse["declared_ceiling"] == 943_718
     assert muse["budget_source"] == "live lookup" and muse["reply"] == "OK"
     assert muse["price_out_per_m"] == 4.25 and muse["served_model"] == MUSE_CORE
-    assert {m for m, _ in calls} == set(o._BUILTIN), "one tiny call per generator"
+    assert {m for m, _ in calls} == set(_CORE), "one tiny call per generator"
     assert {e for _, e in calls} == {"low"}, "the check never asks for deep reasoning"
     assert [r["kind"] for r in res["rows"]].count("decider") == 2
     assert res["warnings"] == []
@@ -2547,7 +2006,7 @@ def test_fleet_check_decider_failures_are_reported():
     def bad_post(url, **kw):
         return _FakeResp(500, {"error": "boom"})
     res, _ = _run_check((get, fake_call, bad_post, calls),
-                        call=lambda: o.fleet_check(["typesafe/jev-1.13"]))
+                        call=lambda: o.fleet_check(["typesafe/jev-latest"]))
     row = res["rows"][0]
     assert row["status"] == "PROBLEM" and "HTTP 500" in row["problems"][0]
 
@@ -2594,7 +2053,12 @@ def test_the_command_line_check_prints_a_table_and_sets_the_exit_code():
 # ---------------------------------------------------------------------------
 def test_new_members_are_pinned_and_hold_no_factual_role():
     assert o._MODELS["meta/muse-ember"]["pin"] == "Meta"
-    assert o._MODELS["moonshotai/kimi-k3.1"]["pin"] is None, "Kimi K3.1's host is not known yet"
+    assert o._MODELS["moonshotai/kimi-k3.1"]["pin"] == "wafer/us"
+    cfg = {**o._MODELS["moonshotai/kimi-k3.1"], **o._CONFIGS["openrouter"]}
+    assert o._check_provenance({"model": "moonshotai/kimi-k3.1", "provider": "Wafer"},
+                               "moonshotai/kimi-k3.1", cfg) is None, "the slug's provider name passes"
+    assert o._check_provenance({"model": "moonshotai/kimi-k3.1", "provider": "Inference.net"},
+                               "moonshotai/kimi-k3.1", cfg).startswith("[SUBSTITUTED]")
     assert o._MODELS["moonshotai/kimi-k3.1"]["klass"] == "CN-OW", "Moonshot is CN-OW (_LAB_CLASS)"
     for m in ("meta/muse-ember", "moonshotai/kimi-k3.1"):
         _, err = o._validate_brief({"role": "verifier", "instruction": "x",
@@ -2607,8 +2071,7 @@ def test_the_routers_are_gone():
     for name in ("_ROUTERS", "call_router", "_router_member"):
         assert not hasattr(o, name), f"{name} should have been removed with the routers"
     tools = {t.name for t in asyncio.run(o.mcp.list_tools())}
-    assert "call_router" not in tools and "route_decide" in tools, \
-        "the decision-model router (route_decide) is a different thing and stays"
+    assert not tools & {"call_router", "route_decide", "route_evidence"}, tools
     try:
         o._resolve("openrouter/auto")
     except KeyError:
@@ -2626,21 +2089,6 @@ def test_the_routers_are_gone():
             assert "call_router" not in line and "openrouter/auto" not in line, (doc, line[:80])
 
 
-def test_every_generator_has_its_seat_in_code_and_in_the_docs():
-    docs = _packaged_docs()
-    assert set(o._SEATS) == set(o._MODELS), "every core generator needs a seat, and no other"
-    rows = {r["model"]: r["seat"] for r in json.loads(o.list_fleet())["fleet"]}
-    assert rows == o._SEATS, "list_fleet must report the seats"
-    for model, seat in o._SEATS.items():
-        for doc in ("SKILL.md", "references/governance.md"):
-            line = next(x for x in docs[doc].splitlines()
-                        if x.startswith("|") and f"`{model}`" in x)
-            assert seat in line, f"{doc} gives `{model}` a different seat from the code ({seat})"
-    assert o._SEATS["meta/muse-spark-1.3"] != o._SEATS["meta/muse-ember"]
-    for unmeasured in ("meta/muse-spark-1.3", "meta/muse-ember", "moonshotai/kimi-k3.1"):
-        assert unmeasured in o._UNVETTED, "a seat is a prior: it grants no factual role"
-        assert unmeasured not in [p for pair in o._ROUTING_PRIOR.values() for p in pair[:1]], \
-            "...and no routing primary until route_evidence has measured it"
 
 
 def _canary_post(holds, fails):
@@ -2654,11 +2102,11 @@ def test_polarity_canary_blocks_panel_members_and_warns_on_others():
     original = requests.post
     requests.post = _canary_post(0.95, 0.90)     # says yes to a claim and to its inverse
     try:
-        panel = _with_env(lambda: o._check_decider("typesafe/jev-1.13"), OPENROUTER_API_KEY="k")
+        panel = _with_env(lambda: o._check_decider("typesafe/jev-latest"), OPENROUTER_API_KEY="k")
         other = _with_temp_decider("typesafe/jev-aux", "US-CLOSED", lambda: _with_env(
             lambda: o._check_decider("typesafe/jev-aux"), OPENROUTER_API_KEY="k"))
         requests.post = _canary_post(0.95, 0.05)
-        clean = _with_env(lambda: o._check_decider("typesafe/jev-1.13"), OPENROUTER_API_KEY="k")
+        clean = _with_env(lambda: o._check_decider("typesafe/jev-latest"), OPENROUTER_API_KEY="k")
     finally:
         requests.post = original
     assert panel["status"] == "PROBLEM" and "polarity canary" in panel["problems"][0]
@@ -2791,17 +2239,15 @@ def test_a_started_row_is_logged_before_the_call_and_listed_while_it_is_open():
             assert entered.wait(5)
             rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
             assert [r["type"] for r in rows] == ["started"] and rows[0]["model"] == "glm-5.3"
-            stats = json.loads(o.fleet_stats())
+            stats = json.loads(o.recover_results())
             assert stats["unfinished_calls"]["count"] == 1
-            assert "per_model" not in stats, "an open call is not a dispatch, success or failure"
             gate.set()
             th.join(5)
         finally:
             gate.set()
             o._call = original
-        stats = json.loads(o.fleet_stats())
+        stats = json.loads(o.recover_results())
         assert stats["unfinished_calls"]["count"] == 0
-        assert stats["per_model"]["glm-5.3"]["dispatches"] == 1
     _log_and_results(run)
 
 
@@ -2810,7 +2256,7 @@ def test_a_call_killed_before_it_finished_is_listed_and_recoverable():
         o._log_event({"type": "started", "ts": "2026-10-01T00:00:00", "task_id": "d536dd8e",
                       "call_id": "c1", "model": "glm-5.3", "mode": "parallel",
                       "role": "critic"})
-        u = json.loads(o.fleet_stats())["unfinished_calls"]
+        u = json.loads(o.recover_results())["unfinished_calls"]
         assert u["count"] == 1 and u["latest"][0]["model"] == "glm-5.3"
         assert u["latest"][0]["age_s"] > 86400
         r = json.loads(o.recover_results("d536dd8e"))
@@ -2866,7 +2312,7 @@ def test_saving_results_never_breaks_a_call_and_cannot_escape_its_folder():
         out = _with_fake_fleet(fleet, lambda: o._logged_call("glm-5.3", msgs, **brief("t-1")))
         assert out == "ok" and o._RESULT_FAILURES == before + 1, \
             "a failed save is counted and never changes the call's result"
-        assert json.loads(o.fleet_stats())["result_write_failures"] == before + 1
+        assert json.loads(o.recover_results())["result_write_failures"] == before + 1
         o._RESULTS_DIR = rdir
         marker = "esc" + uuid.uuid4().hex[:8]          # unique, so a stale folder can't fool it
         _with_fake_fleet(fleet, lambda: o._logged_call("glm-5.3", msgs,
@@ -2887,23 +2333,15 @@ def test_saving_results_never_breaks_a_call_and_cannot_escape_its_folder():
 
 def test_recover_results_validates_its_input_and_reports_nothing_cleanly():
     def run(path, rdir):
-        for bad in ("", "../x", "a b", "-lead"):
+        for bad in ("../x", "a b", "-lead"):
             assert "error" in json.loads(o.recover_results(bad)), bad
+        blank = json.loads(o.recover_results(""))
+        assert blank["unfinished_calls"]["count"] == 0 and "result_write_failures" in blank
         r = json.loads(o.recover_results("never-ran"))
         assert r["saved"] == [] and r["unfinished"] == []
     _log_and_results(run)
 
 
-def test_fleet_stats_reports_latency_from_successful_calls_only():
-    def run(path, rdir):
-        for i, secs in enumerate((10, 20, 30, 40, 100)):
-            o._log_event({"type": "dispatch", "task_id": f"l{i}", "model": "glm-5.3",
-                          "klass": "CN-OW", "mode": "sync", "outcome": "OK", "elapsed_s": secs})
-        o._log_event({"type": "dispatch", "task_id": "lx", "model": "glm-5.3",
-                      "klass": "CN-OW", "mode": "sync", "outcome": "ERROR", "elapsed_s": 999})
-        e = json.loads(o.fleet_stats())["per_model"]["glm-5.3"]["elapsed_s"]
-        assert e == {"n": 5, "median": 30.0, "p90": 100.0, "max": 100.0}, e
-    _log_and_results(run)
 
 
 def test_fleet_check_rows_keep_the_providers_error_text_without_secrets():
@@ -2920,7 +2358,6 @@ def test_only_meta_models_are_in_the_meta_class():
     metas = {m for m, e in o._MODELS.items() if e["klass"] == "META-CLOSED"}
     assert metas == {"meta/muse-spark-1.3", "meta/muse-ember"}
     assert o._MODELS["openai/gpt-terra-latest"]["klass"] == "US-CLOSED"
-    assert o._LAB_CLASS["meta"] == "META-CLOSED"
 
 
 def test_requirements_pin_mcp_below_2_and_the_setup_notes_agree():
@@ -2959,19 +2396,28 @@ def test_the_always_loaded_skill_names_no_retired_model():
         assert dead not in skill, f"SKILL.md still names {dead}"
 
 
-def test_every_registry_model_has_a_seat_in_the_skill_and_in_governance():
-    docs = _packaged_docs()
-    for model in list(o._MODELS) + list(o._DECIDERS):
-        for doc in ("SKILL.md", "references/governance.md"):
-            assert f"`{model}`" in docs[doc], f"`{model}` has no seat in {doc}"
+
+
+def test_every_server_tool_is_documented_and_no_removed_tool_is():
+    import asyncio
+    docs = "\n".join(_packaged_docs().values())
+    tools = {t.name for t in asyncio.run(o.mcp.list_tools())}
+    assert tools >= {"ask_start", "check_job", "decide", "decide_panel", "swarm_plan",
+                     "list_fleet", "fleet_check", "recover_results", "workflow_start",
+                     "orchestra_start", "memory_review"}, sorted(tools)
+    for name in sorted(tools):
+        assert name in docs, f"the server has a tool `{name}` that no packaged doc mentions"
+    for gone in ("route_evidence", "route_decide", "log_outcome", "log_override", "fleet_stats",
+                 "fleet_probe", "fleet_add", "fleet_remove", "decide_compare", "call_router"):
+        assert gone not in tools and gone not in docs, f"{gone} was removed; the docs still name it"
 
 
 def test_the_docs_describe_the_servers_default_ratification_panel():
     docs = _packaged_docs()
-    names = {"typesafe/jev-1.13": "Jev", "perplexity/pplx-decider-latest": "Decider"}
+    names = {"typesafe/jev-latest": "Jev", "perplexity/pplx-decider-latest": "Decider"}
     assert set(names) == set(o._DECIDERS), "a decision model was added: name it here"
     line = next(x for x in docs["SKILL.md"].splitlines()
-                if x.startswith("No synthesis ships until a cross-class panel"))
+                if "No synthesis ships until a cross-class panel" in x)
     for model, short in names.items():
         assert (short in line) == (model in o._DEFAULT_PANEL), \
             f"SKILL.md's ratification line disagrees with _DEFAULT_PANEL about {short}"
@@ -3315,10 +2761,6 @@ def test_the_latest_aliases_float_and_hold_no_factual_role():
             _, err = o._validate_brief({"role": role, "instruction": "x",
                                         "output_contract": contract}, key)
             assert err and f"may not act as a {role}" in err, (key, role)
-        assert key not in [p for pair in o._ROUTING_PRIOR.values() for p in pair], \
-            "unmeasured: not even a routing partner"
-        assert key in json.loads(o.route_evidence("swe"))["explore"], \
-            "offered for exploration, so it can earn a record"
 
 
 def test_alias_provenance_accepts_the_family_and_rejects_anything_else():
@@ -3388,36 +2830,8 @@ CANDIDATES = ("openai/gpt-terra-latest", "google/gemini-flash-latest", "x-ai/gro
               "qwen/qwen4-max", "tencent/hy4")
 
 
-def test_astra_is_gone_from_the_fleet_the_routing_prior_and_the_defaults():
-    assert not [m for m in o._MODELS if "astra" in m.lower()]
-    assert not [m for m in o._SEATS if "astra" in m.lower()]
-    flat = [m for pair in o._ROUTING_PRIOR.values() for m in pair if m]
-    assert not [m for m in flat if "astra" in m.lower()]
-    assert not [m for m in o._DEFAULT_PAIR if "astra" in m.lower()]
-    assert not [m for m in o._ROUTE_BLURB if "astra" in m.lower()]
-    for gone in ("openai/gpt-astra-latest", "~openai/gpt-astra-latest"):
-        assert gone not in o._MODELS
-        out = o.call_model(gone, BRIEF)
-        assert "not in _MODELS" in out or "unknown model" in out or "[ERROR]" in out, out
-    for router in ("openrouter/auto", "openrouter/auto-code"):
-        assert router not in o._MODELS and not hasattr(o, "call_router")
 
 
-def test_the_operators_seat_table_is_in_code_and_every_new_model_is_a_candidate():
-    for model, seat in SEAT_TABLE.items():
-        assert o._SEATS[model] == seat, (model, o._SEATS[model])
-    for model in CANDIDATES:
-        assert model in o._UNVETTED, f"{model} starts with no factual role"
-        assert model not in [m for pair in o._ROUTING_PRIOR.values() for m in pair], \
-            f"{model} starts with no routing prior"
-        assert model in json.loads(o.route_evidence("swe"))["explore"], \
-            f"{model} must be offered for exploration so it can earn a record"
-        _, err = o._validate_brief({"role": "verifier", "instruction": "x",
-                                    "output_contract": {"name": "verifier_v1"}}, model)
-        assert err and "may not act as a verifier" in err, model
-        _, err = o._validate_brief({"role": "critic", "instruction": "x",
-                                    "output_contract": {"name": "critic_v1"}}, model)
-        assert err is None, f"{model} may still review as a critic: {err}"
 
 
 def test_qwen_and_tencent_are_cn_ow_unpinned_workers_with_a_live_ceiling():
@@ -3425,7 +2839,6 @@ def test_qwen_and_tencent_are_cn_ow_unpinned_workers_with_a_live_ceiling():
         e = o._MODELS[model]
         assert e["klass"] == "CN-OW" and e["provider"] == "openrouter" and e["pin"] is None
         assert e["auto_ceiling"] is True and e["max_out"] == 64_000
-    assert o._guest_class("tencent/hy4") == o._guest_class("qwen/qwen4-max") == "CN-OW"
     # Same class as GLM and DeepSeek: none of them may check another.
     for model in NEW_WORKERS:
         out = o._run_adversarial(BRIEF, model_a=model, model_b="glm-5.3")
@@ -3439,21 +2852,363 @@ def test_qwen_and_tencent_are_cn_ow_unpinned_workers_with_a_live_ceiling():
 
 
 def test_google_and_xai_are_their_own_classes_so_sol_and_gemini_review_each_other():
-    assert o._guest_class("google/gemini-x") == "GOOGLE-CLOSED"
-    assert o._guest_class("x-ai/grok-x") == "XAI-CLOSED"
-    assert o._guest_class("openai/gpt-x") == "US-CLOSED"
+    assert o._MODELS["google/gemini-flash-latest"]["klass"] == "GOOGLE-CLOSED"
+    assert o._MODELS["x-ai/grok-latest"]["klass"] == "XAI-CLOSED"
+    assert o._MODELS["openai/gpt-terra-latest"]["klass"] == "US-CLOSED"
     assert len({o._MODELS[m]["klass"] for m in
                 ("openai/gpt-terra-latest", "google/gemini-flash-latest", "x-ai/grok-latest")}) == 3
 
 
-def test_with_astra_gone_the_prior_is_glm_and_deepseek_with_no_partner():
-    assert set(o._DEFAULT_PAIR) == {"glm-5.3", "openai/gpt-terra-latest"}
-    assert o._MODELS[o._DEFAULT_PAIR[0]]["klass"] != o._MODELS[o._DEFAULT_PAIR[1]]["klass"]
-    for work_type, (primary, partner) in o._ROUTING_PRIOR.items():
-        assert primary in ("glm-5.3", "deepseek-v4-pro", "deepseek-v4.1-flash"), work_type
-        assert partner is None, f"{work_type}: no candidate has earned a partner seat"
-    assert json.loads(o.route_evidence("factual", role="verifier"))["recommendation"]["model"] \
-        == "glm-5.3"
+
+
+# ---------------------------------------------------------------------------
+# v21-min — plain requests: ask / ask_start
+# ---------------------------------------------------------------------------
+
+def test_ask_start_sends_a_validated_brief_as_an_xml_envelope_to_each_model_and_checks_the_contract():
+    def run(path, rdir):
+        good = '{"verdict": "PASS", "defects": []}'
+        fleet = _FakeFleet({"glm-5.3": good, "deepseek-v4-pro": "not json"})
+        brief = {"role": "critic", "instruction": "Find defects.",
+                 "context": [{"id": "design", "content": "x"}],
+                 "output_contract": {"name": "critic_v1"}}
+        job = json.loads(_with_fake_fleet(fleet, lambda: o.ask_start(
+            ["glm-5.3", "deepseek-v4-pro"], brief)))
+        res = json.loads(_with_fake_fleet(fleet, lambda: o.check_job(job["job_id"], 10)))
+        assert res["status"] == "complete", res
+        body = json.loads(res["result"])
+        r = body["results"]
+        assert r["glm-5.3"]["outcome"] == "OK" and r["glm-5.3"]["contract"]["valid"] is True
+        assert r["deepseek-v4-pro"]["contract"]["valid"] is False, "a reply that breaks the contract is flagged"
+        assert r["glm-5.3"]["class"] == "CN-OW" and r["glm-5.3"]["content"] == good
+        assert len(fleet.calls) == 2 and all(c["brief"].startswith("<orchestra_brief")
+                                             for c in fleet.calls), "the XML envelope, not free text"
+        saved = json.loads(o.recover_results(body["task_id"]))["saved"]
+        assert sorted(x["model"] for x in saved) == ["deepseek-v4-pro", "glm-5.3"]
+    _log_and_results(run)
+
+
+def test_ask_start_refuses_free_text_unknown_duplicate_and_too_many_models():
+    brief = {"role": "generator", "instruction": "x", "output_contract": {"format": "text"}}
+    for bad in ([], ["glm-5.3", "glm-5.3"], ["glm-5.3", "kimi-k9"], list(o._MODELS)[:7]):
+        assert json.loads(o.ask_start(bad, brief))["status"] == "failed", bad
+    out = json.loads(o.ask_start("glm-5.3", "What is 2+2?"))
+    assert out["status"] == "failed" and "invalid brief" in out["error"], \
+        "a free-text prompt is refused: requests are briefs"
+    assert "ask" not in {t.name for t in __import__("asyncio").run(o.mcp.list_tools())}
+
+
+# ---------------------------------------------------------------------------
+# v21-min — swarm: the ratio, the plan, and fleet agents in worktrees
+# ---------------------------------------------------------------------------
+import subprocess as _sp
+import orchestra_swarm as sw
+
+
+def test_the_swarm_ratio_is_60_70_percent_else_80_90_else_nearest():
+    expected = {1: 0, 2: 1, 3: 2, 4: 3, 5: 3, 6: 4, 7: 6, 8: 5, 9: 6, 10: 7, 11: 7, 12: 8}
+    for n, f in expected.items():
+        assert sw.fleet_count(n) == f, (n, sw.fleet_count(n))
+    for n in range(2, 41):
+        f = sw.fleet_count(n)
+        assert 1 <= f <= n - 1, "at least one Claude agent, at least one fleet agent"
+        fits60 = [k for k in range(1, n) if 0.6 - 1e-9 <= k / n <= 0.7 + 1e-9]
+        fits80 = [k for k in range(1, n) if 0.8 - 1e-9 <= k / n <= 0.9 + 1e-9]
+        if fits60:
+            assert f in fits60, (n, f, "60-70% is used whenever a whole number reaches it")
+        elif fits80:
+            assert f in fits80, (n, f, "else 80-90%")
+
+
+def _fleet_models():
+    return [{"id": "qwen/qwen4-max", "wire": "qwen/qwen4-max", "klass": "CN-OW", "max_out": 64000},
+            {"id": "x-ai/grok-latest", "wire": "~x-ai/grok-latest", "klass": "XAI-CLOSED",
+             "max_out": 64000},
+            {"id": "meta/muse-ember", "wire": "meta/muse-ember", "klass": "META-CLOSED",
+             "max_out": 128000},
+            {"id": "tencent/hy4", "wire": "tencent/hy4", "klass": "CN-OW", "max_out": 64000}]
+
+
+def test_the_swarm_plan_keeps_judgment_tasks_with_claude_and_spreads_classes():
+    tasks = [{"task": f"t{i}", "claude_only": i in (0, 1)} for i in range(6)]
+    p = sw.plan(6, tasks, _fleet_models())
+    assert p["fleet"] == 4 and p["claude"] == 2 and p["band"] == "60-70%"
+    drivers = {a["task"]: a["driver"] for a in p["agents"]}
+    assert drivers["t0"] == drivers["t1"] == "claude"
+    fleet = [a for a in p["agents"] if a["driver"] == "fleet"]
+    assert len({a["klass"] for a in fleet}) == 3, "three classes available, three used first"
+    # more judgment tasks than the ratio allows: judgment wins
+    many = [{"task": f"t{i}", "claude_only": i < 4} for i in range(6)]
+    q = sw.plan(6, many, _fleet_models())
+    assert q["claude"] == 4 and q["fleet"] == 2
+    assert "error" in sw.plan(3, ["a", "b"], _fleet_models()), "one task per agent"
+    assert "error" in sw.plan(4, None, []), "no eligible model is an error, not a silent Claude swarm"
+    one = sw.plan(1, None, _fleet_models())
+    assert one["fleet"] == 0 and one["agents"][0]["driver"] == "claude"
+
+
+def test_the_swarm_plan_tool_offers_unverified_models_with_a_warning_and_honours_the_eligible_file():
+    import tempfile
+    def run(rdir):
+        p = json.loads(o.swarm_plan(4))
+        assert p["fleet"] == 3 and p["claude"] == 1 and p["models_verified"] is False
+        assert "unverified" in p["warning"]
+        assert all(a["model"] in o._MODELS and o._MODELS[a["model"]]["provider"] == "openrouter"
+                   for a in p["agents"] if a["driver"] == "fleet"), "direct-API models cannot drive"
+        assert os.path.exists(p["launch"].split('--plan "')[1].split('"')[0])
+        assert "orchestra_swarm.py" in p["launch"]
+        assert "launch" not in json.loads(o.swarm_plan(1)), "one agent is not a swarm"
+        with tempfile.TemporaryDirectory() as d:
+            f = o.Path(d) / "swarm_eligible.json"
+            f.write_text(json.dumps({"models": ["qwen/qwen4-max", "glm-5.3", "nope/x"]}))
+            saved = o._SWARM_ELIGIBLE_PATH
+            o._SWARM_ELIGIBLE_PATH = f
+            try:
+                q = json.loads(o.swarm_plan(5))
+            finally:
+                o._SWARM_ELIGIBLE_PATH = saved
+        assert q["models_verified"] is True and "warning" not in q
+        assert {a["model"] for a in q["agents"] if a["driver"] == "fleet"} == {"qwen/qwen4-max"}, \
+            "unlisted, unknown and direct-API ids are dropped"
+    _with_temp_results(run)
+
+
+def _git_repo(d):
+    d = o.Path(d)
+    def g(*a):
+        return _sp.run(["git", "-C", str(d), *a], capture_output=True, text=True, check=True)
+    g("init", "-q"); g("config", "user.email", "t@example.com"); g("config", "user.name", "t")
+    (d / "a.txt").write_text("one\n")
+    g("add", "a.txt"); g("commit", "-qm", "init")
+    (d / ".env").write_text("OPENROUTER_API_KEY=untracked-secret\n")     # untracked, like a real .env
+    return d, g
+
+
+class _AgentRun:
+    """A fake `claude`: records how it was started and edits a file in its working folder."""
+    def __init__(self, edit="two\n", rc=0, exc=None):
+        self.edit, self.rc, self.exc, self.seen = edit, rc, exc, []
+
+    def __call__(self, cmd, cwd=None, env=None, **kw):
+        self.seen.append({"cmd": cmd, "cwd": cwd, "env": dict(env), "env_file_visible":
+                          os.path.exists(os.path.join(cwd, ".env")), "kw": kw})
+        if self.exc:
+            raise self.exc
+        if self.edit is not None:
+            with open(os.path.join(cwd, "a.txt"), "w") as f:
+                f.write(self.edit)
+        return _sp.CompletedProcess(cmd, self.rc, stdout="done " + env["ANTHROPIC_AUTH_TOKEN"],
+                                    stderr="")
+
+
+def _agent(i="a1"):
+    return {"id": i, "driver": "fleet", "model": "qwen/qwen4-max", "wire": "qwen/qwen4-max",
+            "task": "fix a.txt", "max_out": 64000}
+
+
+def test_a_fleet_agent_works_in_a_worktree_with_a_scrubbed_environment_and_returns_a_diff():
+    import tempfile
+    os.environ["PLANTED_SECRET"] = "planted-" + uuid.uuid4().hex
+    try:
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            repo, g = _git_repo(d)
+            run = _AgentRun()
+            key = "sk-or-test-" + uuid.uuid4().hex
+            rec = sw.run_agent(_agent(), repo, out, key=key, runner=run)
+            seen = run.seen[0]
+            assert rec["status"] == "changed" and "+two" in rec["diff"] and "-one" in rec["diff"]
+            assert (repo / "a.txt").read_text() == "one\n", "the real checkout is never touched"
+            assert os.path.realpath(seen["cwd"]) != os.path.realpath(str(repo))
+            assert not seen["env_file_visible"], "an untracked .env is not in the worktree"
+            assert set(seen["env"]) == {"PATH", "HOME", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+                                        "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+                                        "ANTHROPIC_SMALL_FAST_MODEL",
+                                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                                        "CLAUDE_CODE_MAX_OUTPUT_TOKENS"}
+            assert "PLANTED_SECRET" not in seen["env"] and seen["env"]["ANTHROPIC_API_KEY"] == ""
+            assert seen["env"]["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+            assert seen["env"]["ANTHROPIC_MODEL"] == "qwen/qwen4-max"
+            assert seen["env"]["HOME"] != os.environ.get("HOME")
+            tools = seen["cmd"][seen["cmd"].index("--tools") + 1].split(",")
+            assert "Bash" not in tools and list(sw.FILE_TOOLS) == tools, "file tools only"
+            assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in seen["env"], "file-only: nothing changed"
+            assert "--max-turns" in seen["cmd"] and seen["kw"]["timeout"] == 900
+            saved = (o.Path(out) / "a1.json").read_text(encoding="utf-8")
+            assert key not in saved and "[REDACTED]" in saved, "the key never reaches a result file"
+            wl = g("worktree", "list").stdout.strip().splitlines()
+            assert len(wl) == 1, "the worktree is removed afterwards"
+    finally:
+        del os.environ["PLANTED_SECRET"]
+
+
+def test_fleet_agent_failures_are_tagged_and_never_lose_the_other_agents():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+        repo, g = _git_repo(d)
+        cases = {"t": _AgentRun(exc=_sp.TimeoutExpired("claude", 1)), "f": _AgentRun(rc=1),
+                 "n": _AgentRun(edit=None), "x": _AgentRun(exc=ValueError("boom")),
+                 "ok": _AgentRun()}
+        plan_obj = {"agents": [dict(_agent(i), id=i) for i in cases]}
+        order = iter(cases)           # agents start in plan order under parallel=1
+        def serial(cmd, cwd=None, env=None, **kw):
+            return cases[next(order)](cmd, cwd=cwd, env=env, **kw)
+        recs = sw.run_swarm(plan_obj, repo, out, key="k" * 12, parallel=1, runner=serial)
+        got = {r["id"]: r["status"] for r in recs}
+        assert got == {"t": "timeout", "f": "failed", "n": "no_change", "x": "failed",
+                       "ok": "changed"}, got
+        assert sorted(p.name for p in o.Path(out).glob("*.json")) == sorted(
+            f"{k}.json" for k in cases), "every agent leaves a file, success or not"
+        assert (repo / "a.txt").read_text() == "one\n"
+        assert len(g("worktree", "list").stdout.strip().splitlines()) == 1
+
+
+def test_the_swarm_launcher_refuses_to_run_without_a_key_and_skips_claude_agents():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+        repo, g = _git_repo(d)
+        plan_file = o.Path(d) / "plan.json"
+        plan_file.write_text(json.dumps({"agents": [dict(_agent("a1")), dict(_agent("a2"), driver="claude")]}))
+        saved_key, saved_fn = os.environ.pop("OPENROUTER_API_KEY", None), sw._key
+        sw._key = lambda: ""
+        try:
+            assert sw.main(["run", "--plan", str(plan_file), "--repo", str(repo), "--out", out]) == 2
+        finally:
+            sw._key = saved_fn
+            if saved_key is not None:
+                os.environ["OPENROUTER_API_KEY"] = saved_key
+        assert list(o.Path(out).glob("*.json")) == [], "nothing was run"
+        rr = _AgentRun()
+        recs = sw.run_swarm(json.loads(plan_file.read_text()), repo, out, key="k" * 12, runner=rr)
+        assert [r["id"] for r in recs] == ["a1"] and len(rr.seen) == 1, \
+            "Claude agents are not launched by the script"
+
+
+def test_the_harness_exports_the_models_that_pass_both_gates():
+    import tempfile
+    ac = _compat()
+    with tempfile.TemporaryDirectory() as d:
+        rows = [{"type": "verdict", "model": m, "feature": f, "status": s, "note": ""}
+                for m, res in (("qwen/qwen4-max", {"tool_loop": "pass", "claude_code_worker": "pass"}),
+                               ("tencent/hy4", {"tool_loop": "pass", "claude_code_worker": "fail"}),
+                               ("x-ai/grok-latest", {"tool_loop": "pass"}))
+                for f, s in res.items()]
+        (o.Path(d) / "m.jsonl").write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+        assert ac.eligible_models(d) == ["qwen/qwen4-max"]
+        outp = o.Path(d) / "swarm_eligible.json"
+        assert ac.main(["report", "--logs", d, "--out", str(o.Path(d) / "r.md"),
+                        "--eligible-json", str(outp)]) == 0
+        assert json.loads(outp.read_text())["models"] == ["qwen/qwen4-max"]
+
+
+# ---------------------------------------------------------------------------
+# v21-min — Bash for four named models: test runner only, public or test repos only
+# ---------------------------------------------------------------------------
+
+def _opt(cmd, flag):
+    return cmd[cmd.index(flag) + 1].split(",")
+
+
+def test_bash_is_limited_to_four_named_models_in_one_place():
+    assert sw.BASH_MODELS == {"meta/muse-spark-1.3", "x-ai/grok-latest",
+                              "openai/gpt-terra-latest", "qwen/qwen4-max"}
+    assert sw.BASH_MODELS <= set(o._MODELS), "every name is a real registry id"
+    assert sw.BASH_RULE == "Bash(python -m pytest:*)" and sw.BASH_RULE != "Bash"
+    assert "Bash" not in sw.FILE_TOOLS and not any(t.startswith("Bash") for t in sw.FILE_TOOLS)
+
+
+def test_a_model_off_the_list_never_gets_bash_even_if_the_plan_asks():
+    import tempfile
+    tencent = {"id": "tencent/hy4", "wire": "tencent/hy4", "klass": "CN-OW", "max_out": 64000}
+    p = sw.plan(3, [{"task": "t", "bash": True}] * 3, [tencent], public_or_test_repo=True)
+    fleet = [a for a in p["agents"] if a["driver"] == "fleet"]
+    assert fleet and all(a["bash"] is False and "not in BASH_MODELS" in a["bash_note"]
+                         and a["tools"] == list(sw.FILE_TOOLS) for a in fleet)
+    assert "bash_guard" not in p, "no agent has Bash, so no Bash warning"
+    # a hand-edited plan file cannot add it either: the launcher decides from the model
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+        repo, g = _git_repo(d)
+        run = _AgentRun()
+        forged = dict(_agent(), model="tencent/hy4", wire="tencent/hy4", bash=True,
+                      tools=[*sw.FILE_TOOLS, "Bash", "Bash(rm:*)"])
+        rec = sw.run_agent(forged, repo, out, key="k" * 12, runner=run, public_or_test_repo=True)
+        cmd = run.seen[0]["cmd"]
+        assert rec["bash"] is False and "Bash" not in _opt(cmd, "--tools")
+        assert not any(t.startswith("Bash") for t in _opt(cmd, "--allowedTools"))
+        assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in run.seen[0]["env"]
+        assert "not in BASH_MODELS" in rec["bash_note"]
+
+
+def test_a_bash_agent_gets_the_narrow_test_runner_rule_never_bare_bash():
+    import tempfile
+    models = [{"id": m, "wire": m, "klass": k, "max_out": 64000} for m, k in (
+        ("qwen/qwen4-max", "CN-OW"), ("tencent/hy4", "CN-OW"), ("x-ai/grok-latest", "XAI-CLOSED"))]
+    p = sw.plan(3, [{"task": "run tests", "bash": True}, "edit", "edit"], models,
+                public_or_test_repo=True)
+    bash_agent = [a for a in p["agents"] if a.get("bash")]
+    assert len(bash_agent) == 1 and bash_agent[0]["model"] in sw.BASH_MODELS, \
+        "the Bash task is given to a model that may have it, even when others are also offered"
+    assert bash_agent[0]["tools"] == [*sw.FILE_TOOLS, sw.BASH_RULE]
+    assert "ONLY guard" in p["bash_guard"] and "not isolation" in p["bash_guard"]
+    assert p["public_or_test_repo"] is True
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+        repo, g = _git_repo(d)
+        run = _AgentRun()
+        rec = sw.run_agent(bash_agent[0], repo, out, key="k" * 12, runner=run,
+                           public_or_test_repo=True)
+        cmd, env = run.seen[0]["cmd"], run.seen[0]["env"]
+        allowed = _opt(cmd, "--allowedTools")
+        assert "Bash" in _opt(cmd, "--tools"), "the tool exists..."
+        assert allowed == [*sw.FILE_TOOLS, "Bash(python -m pytest:*)"], "...but only as the rule"
+        assert "Bash" not in allowed, "never bare Bash"
+        assert env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+        assert rec["bash"] is True and rec["tools"] == allowed
+
+
+def test_bash_is_refused_without_the_public_or_test_repo_flag():
+    import tempfile
+    models = [{"id": "qwen/qwen4-max", "wire": "qwen/qwen4-max", "klass": "CN-OW", "max_out": 64000}]
+    err = sw.plan(3, [{"task": "t", "bash": True}, "b", "c"], models)
+    assert "error" in err and "public or a test project" in err["error"] and "a1" in err["error"]
+    assert "error" in sw.plan(3, [{"task": "t", "bash": True}, "b", "c"], models,
+                              public_or_test_repo="yes"), "only a real True counts"
+    out = json.loads(o.swarm_plan(3, [{"task": "t", "bash": True}, "b", "c"]))
+    assert "error" in out and "only guard" in out["error"]
+    ok = json.loads(o.swarm_plan(3, [{"task": "t", "bash": True}, "b", "c"], public_or_test_repo=True))
+    assert "error" not in ok and ok["public_or_test_repo"] is True
+    # the launcher repeats the check: a plan file that asks for Bash but lacks the flag is file-only
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out_dir:
+        repo, g = _git_repo(d)
+        run = _AgentRun()
+        a = dict(_agent(), model="qwen/qwen4-max", bash=True)
+        rec = sw.run_agent(a, repo, out_dir, key="k" * 12, runner=run)
+        assert rec["bash"] is False and "public or a test project" in rec["bash_note"]
+        assert "Bash" not in _opt(run.seen[0]["cmd"], "--tools")
+        recs = sw.run_swarm({"agents": [dict(a, id="x1")], "public_or_test_repo": True}, repo,
+                            out_dir, key="k" * 12, runner=run)
+        assert recs[0]["bash"] is True, "the plan's flag is what the launcher honours"
+
+
+def test_file_only_agents_are_unchanged_when_bash_is_not_asked_for():
+    models = [{"id": "qwen/qwen4-max", "wire": "qwen/qwen4-max", "klass": "CN-OW", "max_out": 64000}]
+    p = sw.plan(3, None, models, public_or_test_repo=True)
+    assert all(a["tools"] == list(sw.FILE_TOOLS) and a["bash"] is False
+               for a in p["agents"] if a["driver"] == "fleet"), "Bash is off by default, flag or not"
+    assert "bash_guard" not in p
+    claude_only = sw.plan(3, [{"task": "a", "bash": True, "claude_only": True}, "b", "c"], models)
+    assert "error" not in claude_only, "a Claude agent does not use the fleet shell"
+
+
+def test_the_docs_state_the_real_limit_of_the_shell_rule():
+    docs = _packaged_docs()
+    swarm, skill = docs["references/swarm.md"], docs["SKILL.md"]
+    for text in (swarm, skill):
+        low = text.lower()
+        assert "not isolation" in low and "container" in low, "the limit and the missing container"
+        assert "public_or_test_repo" in text
+    assert "only guard" in swarm.lower()
+    for m in sw.BASH_MODELS:
+        assert m in swarm, f"swarm.md does not name {m}"
+    assert "python -m pytest" in swarm and "bubblewrap" in swarm.lower()
 
 
 if __name__ == "__main__":

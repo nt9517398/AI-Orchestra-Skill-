@@ -1,8 +1,155 @@
 # Orchestra v21 upgrade plan: fleet-powered local workers
 
-Status: **Phases 0 and 1 are done; v20.1 (2026-11-23) repaired the baseline and did the offline part of Phase 1.5; v20.2 (2026-11-24) removed the routers and applied the fleet seats in code; v20.3 added three floating "latest" aliases (GPT Sol, Grok, Gemini Pro) as unvetted candidates. Phase 2 is started: the harness is built and tested and the Claude Code output-cap check is measured; the live model matrix has not been run. Phases 3 to 7 are not started.** Evidence: `FINDINGS-2026-11-23.md`.
+Status (2026-11-24): **the plan is replaced by the bare-minimum rebuild in *Revised direction* below; M0–M4 are done offline.** Earlier status: **Phases 0 and 1 are done; v20.1 (2026-11-23) repaired the baseline and did the offline part of Phase 1.5; v20.2 (2026-11-24) removed the routers and applied the fleet seats in code; v20.3 added three floating "latest" aliases (GPT Sol, Grok, Gemini Pro) as unvetted candidates. Phase 2 is started: the harness is built and tested and the Claude Code output-cap check is measured; the live model matrix has not been run. Phases 3 to 7 are not started.** Evidence: `FINDINGS-2026-11-23.md`.
 
-## Objective
+## Revised direction (2026-11-24): bare-minimum Orchestra (v21-min)
+
+**Status (2026-11-24): approved by the owner; M0–M4 are done offline (server pruned, `ask`, swarm, docs, 142 tests); M5 (live run) and M6 (release) wait for an OpenRouter key and the owner's local install.** Owner's answers: measurement off; git worktree isolation, public and test projects only; no Bash for fleet agents; swarm launched by a script. **Workflows, adversarial mode and memory are kept**, with their briefs and contracts. **Ratio:** 60–70% fleet agents, and 80–90% when a whole number cannot reach 60–70%.
+
+**Owner's decision.** Orchestra is over-engineered. Rebuild it to the bare minimum around three uses, and nothing else:
+
+1. **Ask.** Claude sends a **JSON brief**, rendered to an **XML envelope**, with an **output contract** checked on the reply (owner's decision, 2026-11-24: the structured request stays; free text is refused).
+2. **Decide.** Claude runs closed questions that matter (dispatch or not, which answer is better, does a synthesis pass its checklist) through the decision bench: `~typesafe/jev-latest` + `~perplexity/pplx-decider-latest`.
+3. **Swarm.** When Claude Code deploys subagents, **60–70% of them are driven by fleet models** and the rest by default Claude models.
+
+This section supersedes Phases 3–7 above and the seat, promotion-rule and routing material under *Fleet redesign*. Those stay in the document as history. The full v20.5 is commit `7a95b10` (a git tag `v20.5-full` exists locally; pushing a tag was refused by the proxy, so the commit hash is the rollback point).
+
+### Target fleet (unchanged from v20.5, plus the Jev alias and the Kimi pin of 2026-11-24)
+
+| Model (wire id) | Class | Host | Typical use |
+|---|---|---|---|
+| `~openai/gpt-terra-latest` | US-CLOSED | unpinned | Review of code and logic; general reasoning |
+| `~google/gemini-flash-latest` | GOOGLE-CLOSED | unpinned | Second reviewer; fast generation |
+| `~x-ai/grok-latest` | XAI-CLOSED | unpinned | Worker and generator |
+| `qwen/qwen4-max` | CN-OW | unpinned | Lead worker: reasoning and coding |
+| `tencent/hy4` | CN-OW | unpinned | Drafts and bulk |
+| `moonshotai/kimi-k3.1` | CN-OW | `wafer/us` | Math and code where a check grades it |
+| `meta/muse-spark-1.3` | META-CLOSED | Meta | Long-context work |
+| `meta/muse-ember` | META-CLOSED | Meta | Cheap subtasks and drafts |
+| `glm-5.3` (direct API) | CN-OW | Zhipu | Software engineering |
+| `deepseek-v4-pro` (direct API) | CN-OW | DeepSeek | Algorithmic code |
+| `deepseek-flash` (direct API, fleet id `deepseek-v4.1-flash`) | CN-OW | DeepSeek | Cheapest drafts; never checks facts |
+| Bench: `~typesafe/jev-latest` | US-CLOSED | OpenRouter decisions | Gatekeeper, ≤ 32K state |
+| Bench: `~perplexity/pplx-decider-latest` | CN-OW (inference) | OpenRouter decisions | Screener, long states up to 262K |
+
+The Typical use column is advice in the docs, not code: no seats, no routing prior and no role enforcement. Class labels stay, as a single field shown by `list_fleet`, because the one rule worth keeping is "a check should come from a different class than the work it checks".
+
+### What stays, what goes
+
+Line numbers refer to `orchestra_mcp_server.py` at v20.5 (4,353 lines). Result: 2,950 lines (the owner's keeps account for the gap to the first estimate of about 1,000).
+
+| Part (v20.5) | Decision | Why |
+|---|---|---|
+| Key loading, `_CONFIGS`, generator registry (`_MODELS`: provider, class, max_out, pin, api_id, served_as, auto_ceiling) | **Keep**, minus `_SEATS`, `_UNVETTED`, `_NO_VERIFY` | Without them no call can be made safely |
+| Streaming `_call` with the silence rule, provenance (`[SUBSTITUTED]`), host pinning, failure tags (`[ERROR]`, `[TIMEOUT]`, `[EMPTY]`, `[TRUNCATED]`) | **Keep** | They stop a wrong model, a wrong host or a cut-off reply from passing as a real answer |
+| Live output ceilings (`_live_ceiling`) for `~` aliases and unpinned models | **Keep** | A typed-in ceiling above the host's makes every call fail |
+| Decision transport (`_decide_raw`), `decide`, `decide_panel` (two classes), polarity canary in `fleet_check` | **Keep** | This is the bench |
+| `decide_compare` | **Dropped (done)** | One `decide` with a `choice` question asked in both orders does the same job |
+| Error-body capture, key redaction, save-on-return (`results/<task_id>/`), `recover_results` | **Keep** | They fixed real losses (D11: a finished answer lost to a killed run) |
+| Async jobs (`orchestra_start` → `check_job`) | **Keep, simplified** to one start tool | Claude Desktop cuts tool calls at roughly 60–240 s, and deep calls take longer |
+| `fleet_check` and `python orchestra_mcp_server.py --check` | **Keep** | The only way to verify slugs, ceilings and hosts against the live service |
+| Call log (`dispatch_log.jsonl`: model, served model, host, tokens, latency, error) | **Keep, automatic only** | Cheap; it is the evidence when something goes wrong |
+| Structured briefs, contracts, roles (`work_type` is now only a log tag) | **Keep**, for workflows, adversarial mode and memory | Owner's decision. Plain `ask` does not use them |
+| Workflow engine (`workflow_start`) | **Keep** | Owner's decision |
+| Adversarial mode (`orchestra_start(mode="adversarial")`, `orchestra_adversarial`, `orchestra_parallel`) | **Keep** | Owner's decision |
+| Dynamic fleet (`fleet_add`, `fleet_remove`, guests, `fleet_probe`; ~535–710, 2817–2969) | **Drop** | Switched off since v18.1; a model joins by a registry line |
+| Memory bank (`memory_update`, `memory_read`, `memory_review`) | **Keep** | Owner's decision |
+| Routing (`route_evidence`, `route_decide`, router record; ~3619–4004) | **Drop** | Claude picks the model; the docs give advice |
+| Outcome measurement (`log_outcome`, `log_override`, `fleet_stats`) | **Drop** (see open decision 1) | It only paid off through routing, which goes |
+| Seats, `_UNVETTED`, promotion rule, `_ROUTE_BLURB` | **Drop** | No roles to enforce |
+
+### Tool surface (as built)
+
+| Tool | Does |
+|---|---|
+| `ask_start(models, brief)` | The same validated brief, XML-rendered, to 1–6 models in the background; each reply contract-checked. (`call_model` is the quick single-model call.) |
+| `check_job(job_id)` | Poll any background job |
+| `decide`, `decide_panel` | The bench: Jev (`~typesafe/jev-latest`) and the Decider (`~perplexity/pplx-decider-latest`) |
+| `call_model`, `orchestra_start`, `orchestra_parallel`, `orchestra_adversarial`, `workflow_start` | The structured path, kept |
+| `memory_update`, `memory_read`, `memory_review` | Kept |
+| `swarm_plan(n_agents, tasks, repo)` | The fleet/Claude split, a model per fleet agent, the launch command |
+| `list_fleet`, `fleet_check`, `recover_results` | Availability, live verification, what a killed run left (no task id: unfinished calls) |
+
+Removed: `fleet_probe`, `fleet_add`, `fleet_remove`, `decide_compare`, `route_evidence`, `route_decide`, `log_outcome`, `log_override`, `fleet_stats`.
+
+### The swarm
+
+**How a fleet agent runs.** A Claude Code subagent started with the Agent tool always uses the session's own Claude model, so it cannot be driven by a fleet model. A fleet agent is therefore a separate headless Claude Code process, `claude -p "<task>"`, with these variables, which send its API calls to OpenRouter's Anthropic-compatible endpoint:
+
+```
+ANTHROPIC_BASE_URL=https://openrouter.ai/api
+ANTHROPIC_AUTH_TOKEN=<OpenRouter key>
+ANTHROPIC_API_KEY=""
+ANTHROPIC_MODEL=<wire id, e.g. qwen/qwen4-max>
+CLAUDE_CODE_MAX_OUTPUT_TOKENS=<registry max_out, at most 120000>
+```
+
+Claude agents are ordinary subagents from the Agent tool, on default Claude models.
+
+**The ratio rule (owner, 2026-11-24).** For N agents, the fleet count F is a whole number giving 60–70% fleet agents; if none exists, 80–90%; if neither, the share nearest 65%. At least one agent is always Claude. A single agent is not a swarm: Claude decides.
+
+| N | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Fleet | 1 | 2 | 3 | 3 | 4 | 6 | 5 | 6 | 7 | 7 | 8 |
+| Share | 50% | 67% | 75% | 60% | 67% | 86% | 63% | 67% | 70% | 64% | 67% |
+
+N = 2 and 4 reach neither band; N = 7 uses 80–90%. A task marked `claude_only` always goes to a Claude agent, even if that lowers the share.
+
+**Which task goes where.** Fleet agents take bounded tasks with a check: tests to pass, a schema to meet, a file to produce. Claude agents take the tasks that need judgment, repository-wide context or anything sensitive, and they check the fleet agents' work. A fleet agent's output counts only after its check passes (L1); review by a Claude agent or a fleet model of another class comes second.
+
+**Which fleet model.** `swarm_plan` assigns by task type from the table above, and spreads agents across classes when tasks are similar, so that one model's blind spot does not repeat across the swarm.
+
+**Launcher.** `orchestra_swarm.py` (stdlib only) starts the fleet agents named by `swarm_plan`. Each agent gets its own git worktree of `HEAD` (tracked files only), the variables above, file tools only, a turn cap and a time limit. Claude Code has no spend flag, so the spend limit is an OpenRouter key limit. The launcher collects each agent's diff, exit status and cost into `results/<task_id>/`, so a killed swarm keeps what finished. Claude reviews each diff and applies it; fleet agents never write to the real checkout.
+
+**Eligibility.** Only models that pass the Phase 2 harness (`docs/diagnostics/agent_compat.py`: tool loop and a real Claude Code worker) should drive a swarm agent. `report --eligible-json swarm_eligible.json` exports them and `swarm_plan` reads that file; without it every OpenRouter model is offered with a warning.
+
+**Data rule (owner's decision 5, unchanged).** Fleet agents run on test and public projects only until isolation is decided (open decision 2).
+
+### Skill documents
+
+`SKILL.md` is now 73 lines (was about 270): Gate 0, Ask, Decide, Swarm, a short verification ladder, failure tags and an index. The package has six references: `fleet-card.md` (rewritten), `decision-bench.md` (trimmed), `swarm.md` (new), `dispatch-protocol.md`, `verification.md` and `memory.md` (patched for removed tools). `governance.md`, `evidence-base.md`, `research-alignment.md` and `dynamic-fleet.md` are removed from the package and stay in commit `7a95b10`.
+
+### Phases
+
+| # | Do | Exit check |
+|---|---|---|
+| M0 | Record v20.5 as the rollback point | **Done.** Commit `7a95b10` (165 tests); the tag could not be pushed |
+| M1 | Owner approves this plan and answers the open decisions | **Done 2026-11-24**, see decision 15 |
+| M2 | Prune the server to the tool surface above (**done**: 4,353 → 2,950 lines, 142 tests) | All new tests pass offline. Kept behaviour has a test each: provenance, host pin, silence timeout, failure tags, live ceiling, save-on-return, error body, redaction, panel class rule, polarity canary, `--check` exit codes 0/1/2. No network in tests |
+| M3 | `swarm_plan` and `orchestra_swarm.py` (**done**, 7 tests, mutation-checked) | Offline tests with a fake `claude` binary: the ratio table, worktree per agent, variables set and the key never logged, caps enforced, results kept after a kill, ineligible models skipped |
+| M4 | Rewrite `SKILL.md` and the references; rebuild `orchestra.skill` (**done**, 7 files) | Packaging tests (description ≤ 1,004 characters, every file indexed, every registry id in the fleet card); a fresh session asked to "fan this out" plans a 60–70% swarm from the skill alone |
+| M5 | Live run, with an OpenRouter key in the `ai-orchestra-skill` environment | `fleet_check` gives every model OK or a named problem; the Phase 2 matrix decides swarm eligibility; one real swarm on a public repo finishes with diffs Claude applied after tests passed; real spend within the cap |
+| M6 | Release: merge to `main`, update the owner's local copy, test rollback | `orchestra.skill` and the server installed locally; switching back to `v20.5-full` works |
+
+M0–M4 needed no key. M5 cannot be done without one; M6 needs the owner's machine.
+
+### Risks
+
+| Risk | Control |
+|---|---|
+| Rules that moved from code to docs (class-matching in workflow plans, "a model grading its own output") | Stated in the docs; the server still refuses the barred roles, same-class adversarial pairs and same-class panels |
+| A fleet agent reads or leaks something it should not | Worktree only, scrubbed environment, test and public projects only; container isolation is open decision 2 |
+| OpenRouter's Anthropic endpoint or a model mishandles Claude Code's tool use | Phase 2 harness is the gate; ineligible models never drive an agent |
+| A floating alias changes model under a running swarm | Served model logged per call; `fleet_check` before a large swarm |
+| Unverified slugs (Terra, Gemini Flash, Kimi K3.1, the `~` decision aliases) | `fleet_check` in M5 names any that do not exist |
+| Runaway spend | Per-agent spend cap in the launcher; an OpenRouter key limit as a backstop |
+
+### Decisions (answered 2026-11-24)
+
+1. Track whether each model's answers were right: **no** for now; the automatic call log is enough.
+2. Isolation for fleet agents: **a git worktree** with a scrubbed environment, public and test projects only. Docker later if needed.
+3. Bash for fleet agents: **off** until isolation is decided. *Amended 2026-11-25 by decision 17: on for four named models, test runner only, public or test repos only.*
+4. Swarm launch: **a script** that Claude runs with Bash (`orchestra_swarm.py`), not the MCP server.
+5. Keep **workflows, adversarial mode and memory**.
+6. Ratio: **60–70%**, else **80–90%**.
+
+### Still open
+
+- Run the live matrix and a real swarm (M5) with an OpenRouter key and a spend limit on it.
+- Confirm the unchecked slugs (Terra, Gemini Flash, Kimi K3.1, Qwen 4 Max, Tencent HY4) and whether the decisions endpoint accepts the `~` aliases.
+- Install on the owner's machine: copy `orchestra_mcp_server.py` **and** `orchestra_swarm.py`, `requirements.txt`, `.env`; upload the new `orchestra.skill`; merge the branch to `main` (M6).
+
+## Objective (original v21 plan; see *Revised direction* above)
 
 Let Orchestra run isolated Claude Code workers whose brain is a fleet model, while Claude stays conductor, so that file-level work can move off the Claude usage limit without losing Orchestra's verification, cost control or data safety.
 
@@ -244,3 +391,17 @@ Phase 2 note on decision 3 (measured 2026-11-24, Claude Code 2.1.331): a worker 
 12. Roles table (answered 2026-11-24): Astra, `openrouter/auto` and `openrouter/auto-code` removed; Sol chief reviewer, Gemini second reviewer and generator, Grok worker and generator, Qwen lead worker, Tencent worker, Spark lead long-context worker, Ember efficient worker, Granite math and code where a check grades it; Google and xAI are their own classes; the new five start as candidates. Applied in v20.4. Open: confirm the Qwen and Tencent slugs, pin hosts, and decide whether Sol should be allowed any factual role.
 
 13. **Simpler fleet (answered 2026-11-24, v20.5).** Solar Decide removed; the bench is Jev + `~perplexity/pplx-decider-latest`. GPT Sol replaced by `~openai/gpt-terra-latest`; Gemini Pro by `~google/gemini-flash-latest`; IBM Granite by `moonshotai/kimi-k3.1` (CN-OW, same seat). Grok, Muse Spark, Muse Ember, Tencent HY4 and Qwen 4 Max unchanged. The swarm pattern (Claude Code subagents on fleet models through OpenRouter) is in `SKILL.md`, marked unverified. Open: the Kimi K3.1, Terra and Flash slugs are not checked against OpenRouter, and whether the decisions endpoint accepts the Decider's `~` alias is unknown; the live run answers both.
+
+14. Decision bench aliases (answered 2026-11-24): `~typesafe/jev-latest` replaces `typesafe/jev-1.13`; with `~perplexity/pplx-decider-latest` it forms the bench. Kimi K3.1 host: chosen by Claude from the owner's three options as `wafer/us`, because the other two are 4-bit quantized by name and the seat is math and code. Bare-minimum rebuild approved in principle, plan first: see *Revised direction*.
+
+15. Rebuild go-ahead (answered 2026-11-24): proceed with the bare-minimum rebuild on the recommendations above, keeping workflows, adversarial mode and memory, with the 60–70% / 80–90% ratio. Done offline as M0–M4 (commits after `7a95b10`). Jev is `~typesafe/jev-latest`; Kimi K3.1 is pinned to `wafer/us`.
+
+16. Requests stay structured (answered 2026-11-24): JSON brief + XML envelope + output contract is how Claude sends every request. The plain `ask` tool was removed; `ask_start` takes a brief.
+
+17. **Bash for fleet agents (answered 2026-11-25).** Bash is **on for four named models** (`meta/muse-spark-1.3`, `x-ai/grok-latest`, `openai/gpt-terra-latest`, `qwen/qwen4-max`; the list is `BASH_MODELS` in `orchestra_swarm.py`), **as the test-runner rule only** (`Bash(python -m pytest:*)`, never bare Bash), and **only when the caller passes `public_or_test_repo=true`**, which is the only guard on what the shell can reach. Off by default; per agent (`"bash": true` on a task); the launcher re-derives each agent's tools from its model, so a hand-edited plan cannot widen them; any other model gets file tools only. Bash agents also get `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`.
+
+    **What was checked offline** (Claude Code 2.1.332, stub model; `docs/diagnostics/bash_probe.py`, log in `docs/agent-compat-logs/2026-11-25/`): the rule syntax is accepted and enforced for the test runner (`env`, `curl`, `python -c` are refused in headless mode); Claude Code also runs its own read-only commands (`echo`, in-worktree `cat` and `ls`) outside the rule; a Python process reads the key from its environment unless the scrub is on, and with the scrub on (needs bubblewrap and socat, otherwise every shell command is refused) it does not; with the scrub on, a shell command **still wrote files into the real repository, the home directory and `/tmp`, and read a file outside the worktree**; a connection to a local port worked and one to an outside host failed.
+
+    **Therefore this is a permission rule, not isolation.** A Bash agent can alter the real checkout, and a test run executes arbitrary code. Full Bash stays **blocked until container isolation exists**: a throwaway container holding only a copy of the repo, with network limited to OpenRouter.
+
+    **Still open, and must pass before Bash is used on anything wider than a throwaway repo:** (a) container isolation; (b) the hostile-agent test: a canary file outside the task, a connection to another host, and an edit outside the worktree must all fail, and today the write and read cases succeed; (c) the live check that real models use the rule as the offline probe predicts; (d) Windows and macOS behaviour of the scrub (the probe ran on Linux only).
