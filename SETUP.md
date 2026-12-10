@@ -1,5 +1,7 @@
 # Setup
 
+Canonical workspace orientation, execution phases, and task acceptance criteria live in `../README.md`, `../PLAN.md`, and `../TODO.md`.
+
 ## What runs where
 
 - `orchestra.skill` is instructions. Upload it to claude.ai (Settings, Capabilities, Skills). It calls nothing.
@@ -8,16 +10,18 @@
 ## Install
 
 ```
-python -m pip install -r requirements.txt
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe test_orchestra.py
 ```
 
-`requirements.txt` pins `mcp` below 2. mcp 2.x renamed `FastMCP`, so an unpinned `pip install mcp` makes the server fail at import; if that happens the error says so.
+On Linux/macOS use `python3 -m venv .venv` and `.venv/bin/python` instead. `requirements.txt` pins `mcp` below 2. mcp 2.x renamed `FastMCP`, so an unpinned `pip install mcp` makes the server fail at import; if that happens the error says so. The test suite is offline and needs no API keys; it ignores the keys in `.env`. Its one live check runs only when `ORCHESTRA_LIVE_TESTS=1` is set in the shell.
 
 ## Keys
 
 The server reads its keys from **its own process environment or from a `.env` file next to the script**, and from nowhere else. Claude Desktop's sign-in and its Developer Mode gateway settings are separate things and do not reach the server. A missing key shows up as `[SKIPPED] OPENROUTER_API_KEY not set` (or the `ZHIPU_` / `DEEPSEEK_` equivalent).
 
-1. Copy `.env.example` to `.env` in this folder and fill it in.
+1. If `.env` does not already exist, copy `.env.example` to `.env` in this folder and fill it in. Never overwrite an existing credential file with the example.
 2. Hosts the server calls: `openrouter.ai`, `api.deepseek.com`, `open.bigmodel.cn`. A firewall, VPN or DNS filter that blocks them blocks the models behind them.
 
 ## Register the server in Claude Desktop
@@ -43,7 +47,7 @@ Keys may instead go in an `"env": { "OPENROUTER_API_KEY": "..." }` block next to
 python orchestra_mcp_server.py --check
 ```
 
-It looks up each model's real limits and makes one tiny real call per model (about a cent in all). Exit 0: something was tested and nothing failed. Exit 1: a problem, with the fix printed. Exit 2: nothing could be tested because no keys are set; that is not a pass.
+It looks up each model's real limits and makes one small real call per configured model. The expanded registry has 21 generators plus two deciders, so cost and rate-limit behavior depend on the configured providers; set a provider-side key cap first and do not rely on the retired pre-expansion cost estimate. Exit 0: something was tested and nothing failed. Exit 1: a problem, with the fix printed. Exit 2: nothing could be tested because no keys are set; that is not a pass.
 
 ## Saved results
 
